@@ -1,0 +1,18 @@
+{
+  "projeto": "MEU PROJETO",
+  "producao": "Nome da produtora",
+  "pasta": "MEU_PROJETO",
+  "hash": "md5",
+  "copias_minimas": 2,
+  "miniaturas": {"largura": 480, "janela": 2.0},
+  "especificacao": {
+    "video": {"fps": "24/1", "largura": 4096, "altura": 2160, "pix_fmt": "yuv422p10le", "audio_obrigatorio": true},
+    "audio": {"taxa": 48000}
+  },
+  "fontes": [
+    {"id": "A",  "nome": "CAM A · Sony FX3",       "tipo": "camera", "pasta": "01_CAMERAS/CAM_A_FX3", "rolo": "A", "curva": "slog3"},
+    {"id": "B",  "nome": "CAM B",                  "tipo": "camera", "pasta": "01_CAMERAS/CAM_B",     "rolo": "B"},
+    {"id": "SD", "nome": "Som direto",             "tipo": "som",    "pasta": "02_SOM-DIRETO",        "rolo": "SD"},
+    {"id": "F",  "nome": "Fotos de cena / celular", "tipo": "outro",  "pasta": "03_OUTROS/FOTOS",      "rolo": "F"}
+  ]
+}
