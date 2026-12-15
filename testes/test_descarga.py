@@ -1,11 +1,13 @@
 """Testes do Descarga: python3 testes/test_descarga.py (precisa de ffmpeg e ffprobe; não usa HD, câmera nem Resolve)."""
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
 import random
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -418,6 +420,82 @@ class LinhaDeComando(Base):
         self.assertEqual(1, self.rodar("resumo", self.pasta, *pj, "--diaria", "D09_260310")[0])
 
 
+@unittest.skipUnless(cenario.sys.platform == "darwin", "o app é de Mac")
+class Atualizacao(Base):
+    """Um GitHub de mentira: _baixar responde a página da versão e o zip."""
+
+    def montar(self, pasta, versao):
+        r = pasta / "Descarga.app/Contents"
+        (r / "Resources").mkdir(parents=True)
+        (r / "MacOS").mkdir()
+        shutil.copy("/usr/bin/true", r / "MacOS/Descarga")
+        (r / "Info.plist").write_text('<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Descarga</string>'
+                                      "<key>CFBundleIdentifier</key><string>teste</string></dict></plist>")
+        (r / "Resources/descarga.py").write_text(f'#\nVERSAO = "{versao}"\n')
+        subprocess.run(["codesign", "--force", "--deep", "-s", "-", str(r.parent)], check=True, capture_output=True)
+        return r.parent
+
+    def setUp(self):
+        super().setUp()
+        self.app = self.montar(self.pasta / "Aplicativos", "1.0")
+        self.publicar("99.1")
+        self.d.pasta_global = lambda: self.pasta / "global"
+        (self.pasta / "global").mkdir()
+        self.d._baixar = lambda url: json.dumps(self.pagina).encode() if "api.github.com" in url else self.zip
+
+    def publicar(self, versao, dentro=None):
+        novo = self.montar(Path(tempfile.mkdtemp(dir=self.pasta)), dentro or versao)
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", str(novo), str(self.pasta / "n.zip")], check=True)
+        self.zip = (self.pasta / "n.zip").read_bytes()
+        self.pagina = {"tag_name": "v" + versao, "assets": [{
+            "name": "Descarga.app.zip", "digest": "sha256:" + hashlib.sha256(self.zip).hexdigest(),
+            "browser_download_url": f"https://github.com/{self.d.REPO}/releases/download/v{versao}/Descarga.app.zip"}]}
+
+    def versao(self, app):
+        return (app / "Contents/Resources/descarga.py").read_text().split('"')[1]
+
+    def test_so_avisa_versao_mais_nova(self):
+        self.assertEqual("99.1", self.d.versao_nova()["versao"])
+        for tag in ("v" + self.d.VERSAO, "v1.9", "teste", None):
+            self.pagina["tag_name"] = tag
+            self.assertIsNone(self.d.versao_nova(), tag)
+
+    def test_troca_e_guarda_a_anterior(self):
+        self.d.atualizar_app(self.d.versao_nova(), self.app)
+        self.assertEqual("99.1", self.versao(self.app))
+        self.assertEqual("1.0", self.versao(self.pasta / "global/versao_anterior/Descarga.app"))
+        self.assertEqual(["Descarga.app"], [x.name for x in self.app.parent.iterdir()])
+
+    def test_na_duvida_nao_troca(self):
+        boa = self.d.versao_nova()
+        self.publicar("99.1", dentro="98")
+        casos = [dict(boa, sha256="sha256:0"), dict(boa, sha256=""), dict(boa, zip="https://outro.com/Descarga.app.zip"),
+                 self.d.versao_nova()]
+        for nova in casos:
+            with self.assertRaises(self.d.Falhou):
+                self.d.atualizar_app(nova, self.app)
+        self.zip = b"nao e zip"
+        with self.assertRaises(self.d.Falhou):
+            self.d.atualizar_app(dict(boa, sha256="sha256:" + hashlib.sha256(self.zip).hexdigest()), self.app)
+        self.assertEqual("1.0", self.versao(self.app))
+        self.assertEqual(["Descarga.app"], [x.name for x in self.app.parent.iterdir()])
+
+    def test_troca_que_falha_devolve_o_app(self):
+        certo, d = os.rename, self.d
+
+        def falha(a, b):
+            if Path(b) == self.app and "velho" not in str(a):
+                raise OSError("sem permissão")
+            certo(a, b)
+        os.rename = falha
+        try:
+            with self.assertRaises(d.Falhou):
+                d.atualizar_app(d.versao_nova(), self.app)
+        finally:
+            os.rename = certo
+        self.assertEqual("1.0", self.versao(self.app))
+
+
 class Tela(Base):
     def setUp(self):
         super().setUp()
@@ -459,6 +537,14 @@ class Tela(Base):
         self.assertTrue(j["resultado"]["pode_formatar"], j["msg"])
         self.assertIn("já foi descarregado", self.pedir("/api/iniciar", b)["erro"])
         self.assertIn("só abro arquivos", self.pedir("/api/abrir", {"caminho": "/etc/hosts"})["erro"])
+
+    def test_atualizar_espera_o_trabalho(self):
+        self.assertIsNone(self.pedir("/api/estado")["nova"])
+        self.assertIn("última versão", self.pedir("/api/atualizar", {})["erro"])
+        self.est.nova = {"versao": "99", "pagina": "p", "zip": "", "sha256": ""}
+        self.assertEqual({"versao": "99", "pagina": "p"}, self.pedir("/api/estado")["nova"])
+        self.est.rj = {"fase": "rodando"}
+        self.assertIn("espere", self.pedir("/api/atualizar", {})["erro"])
 
     def test_premiere_com_erro_nao_trava(self):
         self.e.descarregar("CARTAO_SA1", "SA")

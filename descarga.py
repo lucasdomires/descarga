@@ -53,7 +53,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSAO = "1.19"
+VERSAO = "1.20"
+REPO = "lucasdomires/descarga"  # de onde vêm as atualizações
 BLOCO = 8 * 1024 * 1024
 MARGEM_LIVRE = 1024 ** 3  # 1 GB a mais do que o necessário em cada destino
 PARCIAL = ".descarga-parcial"
@@ -4621,8 +4622,65 @@ def verificar(alvo: Path) -> int:
 
 # ───────────────────────────── app (navegador) ─────────────────────────────
 
+def _baixar(url: str) -> bytes:
+    """Pelo curl do sistema, só https (inclusive nos redirecionamentos): ele usa os certificados do Mac."""
+    r = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "8",
+                        "--max-time", "120", "--max-filesize", "100000000", url], capture_output=True)
+    if r.returncode:
+        raise Falhou("não consegui falar com o GitHub: " + r.stderr.decode(errors="replace").strip()[-200:])
+    return r.stdout
+
+
+def _num_versao(v: str) -> tuple:
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", v or "")
+    return tuple(int(x) for x in m[1].split(".")) if m else ()
+
+
+def versao_nova() -> dict | None:
+    """A última versão publicada no GitHub, se for mais nova que esta."""
+    r = json.loads(_baixar(f"https://api.github.com/repos/{REPO}/releases/latest"))
+    if _num_versao(r.get("tag_name")) <= _num_versao(VERSAO):
+        return None
+    zips = [a for a in r.get("assets", []) if a.get("name") == "Descarga.app.zip"]
+    return {"versao": r["tag_name"].lstrip("v"), "pagina": f"https://github.com/{REPO}/releases/latest",
+            "zip": zips[0]["browser_download_url"] if zips else "", "sha256": (zips[0].get("digest") or "") if zips else ""}
+
+
+def atualizar_app(nova: dict, app_: Path) -> None:
+    """Troca o Descarga.app pela versão nova, conferida antes. O app de agora fica guardado em versao_anterior/."""
+    if app_.suffix != ".app" or not os.access(app_.parent, os.W_OK):
+        raise Falhou("não consigo trocar o app nesta pasta: mova o Descarga.app para Aplicativos, ou baixe a versão nova na página")
+    if not nova["zip"].startswith(f"https://github.com/{REPO}/releases/download/") or not nova["sha256"].startswith("sha256:"):
+        raise Falhou("a versão nova não tem um app conferível para baixar: veja a página")
+    dados = _baixar(nova["zip"])
+    if "sha256:" + hashlib.sha256(dados).hexdigest() != nova["sha256"]:
+        raise Falhou("o arquivo baixado não confere com o do GitHub; nada foi trocado")
+    guarda = pasta_global() / "versao_anterior" / "Descarga.app"
+    try:
+        with tempfile.TemporaryDirectory(prefix=".descarga-", dir=app_.parent) as t:
+            tmp = Path(t)
+            (tmp / "novo.zip").write_bytes(dados)
+            novo = tmp / "Descarga.app"
+            subprocess.run(["ditto", "-x", "-k", str(tmp / "novo.zip"), t], check=True, capture_output=True)
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(novo)], check=True, capture_output=True)
+            py = (novo / "Contents/Resources/descarga.py").read_text(encoding="utf-8")
+            if f'\nVERSAO = "{nova["versao"]}"\n' not in py:
+                raise Falhou("o app baixado não é da versão anunciada; nada foi trocado")
+            shutil.rmtree(guarda, ignore_errors=True)
+            subprocess.run(["ditto", str(app_), str(guarda)], check=True, capture_output=True)
+            os.rename(app_, tmp / "velho.app")
+            try:
+                os.rename(novo, app_)
+            except OSError:
+                os.rename(tmp / "velho.app", app_)
+                raise
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise Falhou(f"não consegui trocar o app: {e}")
+
+
 class Estado:
     def __init__(self, cfg: dict):
+        self.nova: dict | None = None  # versão mais nova no GitHub
         self.job: Trabalho | None = None
         self.luts = luts_resolve()
         self.fj: dict | None = None  # folha de frames ou burn-in (idem)
@@ -4740,7 +4798,8 @@ def fazer_handler(est: Estado):
                     "historico": historico(cfg, est.prefs.get("destinos", [])), "hoje": hoje_da_diaria(cfg).isoformat(),
                     "diarias": sorted(diarias_existentes([raiz_destino(cfg, d) for d in est.prefs.get("destinos", [])
                                                           if Path(d).is_dir()]), reverse=True),
-                    "chrome": bool(achar_chrome()), "resolve_job": est.rj, "frames_job": est.fj})
+                    "chrome": bool(achar_chrome()), "resolve_job": est.rj, "frames_job": est.fj,
+                    "nova": est.nova and {k: est.nova[k] for k in ("versao", "pagina")}})
             return self._resp(404, {"erro": "não existe"})
 
         def do_POST(self):
@@ -4913,6 +4972,14 @@ def fazer_handler(est: Estado):
                 if est.job:
                     est.job.cancelar = True
                 return {"ok": True}
+            if caminho == "/api/atualizar":
+                if ocupado or any(x and x.get("fase") != "fim" for x in (est.rj, est.fj)):
+                    raise Falhou("espere o trabalho que está rodando terminar para atualizar")
+                if not est.nova:
+                    raise Falhou("o app já está na última versão")
+                atualizar_app(est.nova, Path(__file__).resolve().parents[2])
+                est.nova = None
+                return {"ok": True}
             if caminho == "/api/limpar":
                 if not ocupado:
                     est.job = None
@@ -4962,6 +5029,13 @@ def app(cfg: dict, porta: int, abrir: bool = True) -> None:
           f"  Deixe esta janela aberta enquanto descarrega (fechar aqui interrompe a cópia).\n", flush=True)
     if abrir:
         webbrowser.open(url)
+
+    def procurar_versao() -> None:
+        try:
+            est.nova = versao_nova()
+        except Exception:  # noqa: BLE001  (sem internet no set é o normal: segue calado)
+            pass
+    threading.Thread(target=procurar_versao, daemon=True).start()
 
     def encerrar() -> None:
         if est.job and est.job.fase != "fim":
@@ -5231,7 +5305,7 @@ button:focus-visible{outline:3px solid #a9d0ff;outline-offset:2px}
 .dia .tab{overflow-x:auto;padding:0 18px 10px 50px}.dia td,.dia th{white-space:nowrap}.dia tr:last-child td{border-bottom:0}
 </style></head><body>
 <header><h1 id="tit">Descarga</h1><span class="esp" id="esp"></span>
-<span class="dir"><button class="sec" id="bProj" title="Editar o projeto, abrir outro ou criar um novo (⌘,)">Projeto…</button></span></header>
+<span class="dir"><button id="bNova" hidden></button><button class="sec" id="bProj" title="Editar o projeto, abrir outro ou criar um novo (⌘,)">Projeto…</button></span></header>
 <div id="editor" hidden></div>
 <div id="avisos" role="status"></div>
 <main>
@@ -5357,6 +5431,7 @@ async function atualizar(){
  $("tit").textContent="Descarga · "+P.projeto;
  $("esp").textContent=[P.producao,v.largura?v.largura+"x"+v.altura:null,v.fps?((FPS.find(x=>x[0]===v.fps)||[0,v.fps])[1])+" fps":null,(P.hash||"md5").toUpperCase()+(P.conferir_origem?" + cartão":""),E.ffprobe?"ffprobe ok":"sem ffprobe (relatório sem TC)"].filter(Boolean).join(" · ");
  $("minc").textContent=P.copias_minimas;
+ $("bNova").hidden=!E.nova;if(E.nova)$("bNova").textContent="Atualizar para "+E.nova.versao;
  const sig=E.projeto_caminho+JSON.stringify(P.fontes);
  if(sig!==projSig){const ant=$("fonte").value;$("fonte").innerHTML="";for(const f of P.fontes)$("fonte").append(el("option",{value:f.id},f.nome));
   if(P.fontes.some(f=>f.id===ant))$("fonte").value=ant;if(!projSig){$("data").value=E.hoje;dataMexida=false}projSig=sig;assinatura="";
@@ -5682,6 +5757,14 @@ function escolher(modo){
  const c=prompt(modo==="novo"?"Pasta do projeto novo (ex.: /Users/eu/Projetos/MEU_DOC):":"Caminho do projeto.json (ou da pasta do projeto):");
  if(c)(modo==="novo"?projetoNovo:projetoAbrir)(c.trim());
 }
+$("bNova").onclick=async()=>{
+ const n=E.nova,r=await perguntar("Atualizar para a "+n.versao+"?",["Você está na "+E.versao+". O app baixa a versão nova do GitHub, confere e troca. A versão de agora fica guardada.","Evite atualizar no meio de uma diária."],
+  [["nao","Agora não","sec"],["ver","Ver o que mudou","sec"],["sim","Atualizar"]]);
+ if(r==="ver"){window.open(n.pagina);return}if(r!=="sim")return;
+ const b=$("bNova");b.disabled=true;b.textContent="Atualizando…";
+ const s=await api("/api/atualizar",{});b.disabled=false;
+ if(s.erro)avisar("er","Não atualizou",s.erro,[],[["Abrir a página",()=>window.open(n.pagina)]]);else avisar("","Atualizado para a "+n.versao,"Feche e abra o Descarga para usar a versão nova.");
+ atualizar()};
 $("bProj").onclick=()=>R?fecharEditor():abrirEditor();
 $("go").onclick=()=>iniciar();
 $("dSel").onchange=async()=>{const nova=$("dSel").value;

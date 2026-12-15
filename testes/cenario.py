@@ -149,7 +149,7 @@ def diaria_completa(e: Ensaio) -> dict:
 _HORAS = [(re.compile(x), y) for x, y in (
     (r"\d{4}-\d\d-\d\d[T _]\d\d[:h]?\d\d[:m]?\d\d(\.\d+)?([+-]\d\d:?\d\d|Z)?", "<HORA>"),
     (r"\b\d{2}/\d{2}/\d{4},? (às )?\d\d[:h]\d\d(:\d\d)?", "<HORA>"),
-    (r"\d\d:\d\d–\d\d:\d\d", "<HORA>"), (r"\b1\.1[0-9]\b", "<VERSAO>"), (r"renumerado_[\w-]+", "renumerado_<HORA>"),
+    (r"\d\d:\d\d–\d\d:\d\d", "<HORA>"), (r"\b1\.[12][0-9]\b", "<VERSAO>"), (r"renumerado_[\w-]+", "renumerado_<HORA>"),
     (r"\b(c4)[1-9A-HJ-NP-Za-km-z]{88}\b", "<C4>"))]
 
 

@@ -1,9 +1,9 @@
 # Descarga
 
 App de descarga de cartões para o set, no Mac. Copia cada cartão (câmera, som, fotos) para **dois ou mais HDs ao mesmo tempo**, relê tudo do disco
-para conferir por hash e organiza a diária em pastas, com relatórios. Funciona sem internet.
+para conferir por hash e organiza a diária em pastas, com relatórios. Funciona sem internet: ela só serve para saber se há versão nova.
 
-> **Versão 1.19, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
+> **Versão 1.20, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
 > Resolve aberto. Antes de levar para o set, faça uma descarga de ensaio, com um cartão que já tenha cópia segura.
 
 ## O que faz
@@ -37,6 +37,14 @@ funcionam igual.
 ```bash
 brew install ffmpeg
 ```
+
+## Atualizar
+
+Ao abrir com internet, o app pergunta ao GitHub qual é a última versão. Se houver uma mais nova, aparece o botão **Atualizar para…** no alto da
+janela. Nada muda sem o seu clique. O app baixa a versão nova, confere e troca; depois é só fechar e abrir. A anterior fica guardada em
+`~/Library/Application Support/Descarga/versao_anterior/`: para voltar, ponha esse `Descarga.app` no lugar do novo.
+
+Não atualize no meio de uma diária. Nenhum dado do projeto é enviado.
 
 ## Criar o projeto
 
@@ -111,3 +119,24 @@ Para saber se uma mudança alterou algum arquivo gravado, compare a versão de a
 ```bash
 python3 testes/comparar.py antes/descarga.py descarga.py
 ```
+
+### Publicar uma versão
+
+Mude `VERSAO` no `descarga.py`, rode os testes, monte o app e publique com a etiqueta igual à versão. O botão de atualizar procura exatamente o arquivo
+`Descarga.app.zip`.
+
+```bash
+zsh app/montar_app.sh
+```
+
+```bash
+ditto -c -k --keepParent pronto/Descarga.app pronto/Descarga.app.zip
+```
+
+```bash
+gh release create v1.20 pronto/Descarga.app.zip --title "Descarga 1.20" --notes "O que mudou"
+```
+
+## Como foi feito
+
+O código foi escrito com o Claude, da Anthropic, a partir do trabalho de descarga num set de verdade.
