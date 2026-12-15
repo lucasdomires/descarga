@@ -139,4 +139,8 @@ gh release create v1.20 pronto/Descarga.app.zip --title "Descarga 1.20" --notes 
 
 ## Como foi feito
 
-O código foi escrito com o Claude, da Anthropic, a partir do trabalho de descarga num set de verdade.
+O código foi escrito com o Claude Code, da Anthropic, a partir do trabalho de descarga num set de verdade.
+
+## Licença
+
+[MIT](LICENSE): use, mude e compartilhe, mantendo o crédito. O app vem sem garantia.
