@@ -538,6 +538,64 @@ class Tela(Base):
         self.assertIn("já foi descarregado", self.pedir("/api/iniciar", b)["erro"])
         self.assertIn("só abro arquivos", self.pedir("/api/abrir", {"caminho": "/etc/hosts"})["erro"])
 
+    def test_nova_fonte_e_equipe_ficam_no_projeto(self):
+        self.e.descarregar("CARTAO_A1", "A")
+        self.est.usar(self.d.carregar_projeto(Path(self.e.cfg["_caminho"])))
+        antes = self.est.cfg["fontes"]
+        self.assertEqual({"ok": True, "equipe": "3"}, self.pedir("/api/nova_equipe", {"equipe": " 3 "}))
+        self.pedir("/api/nova_equipe", {"equipe": "3"})
+        nova = {"nome": "CAM D", "tipo": "camera", "rolo": "D", "pasta": "01_CAMERAS/CAM_D", "curva": "slog3", "equipe": "Drone"}
+        self.assertEqual("D", self.pedir("/api/nova_fonte", {"fonte": nova})["id"])
+        self.assertIn("prefixo", self.pedir("/api/nova_fonte", {"fonte": nova})["erro"])  # repetida não entra
+        self.assertIn("erro", self.pedir("/api/nova_fonte", {"fonte": {**nova, "rolo": "E", "pasta": "../fora"}}))
+        self.assertIn("erro", self.pedir("/api/nova_equipe", {"equipe": " "}))
+        lido = self.d.carregar_projeto(Path(self.est.cfg["_caminho"]))
+        self.assertEqual((antes, "CAM D", ["3"]), (lido["fontes"][:-1], lido["fontes"][-1]["nome"], lido["equipes"]))
+        pl = self.d.planejar(lido, str(TMP / "cartoes/CARTAO_B1"), "D", [str(h) for h in self.e.hds], DATA)
+        self.assertEqual("D001", pl["rolo"][:1] + "001")
+        salvo = self.d.validar_projeto(json.loads(json.dumps(lido)), lido, {"A"})  # o editor não perde a equipe nova
+        self.assertEqual(["3"], salvo["equipes"])
+
+    def test_aviso_no_celular(self):
+        d, saiu = self.d, []
+        d.pasta_global = lambda: self.pasta
+        d.mandar_aviso = lambda canal, texto, urgente=False, insistir=False: saiu.append((canal, texto, urgente))
+
+        def rodar(cartao, fonte, **k):
+            j = d.Trabalho(self.e.cfg, self.e.plano(cartao, fonte, **k))
+            d.descarregar_e_avisar(j)
+            return j
+        rodar("CARTAO_F1", "F")
+        self.assertEqual([], saiu)  # desligado: nada sai
+        self.assertIn("ligue", self.pedir("/api/aviso", {"testar": True})["erro"])
+        canal = self.pedir("/api/aviso", {"ligar": True})["aviso"]["canal"]
+        self.assertEqual(canal, self.pedir("/api/aviso", {"ligar": True})["aviso"]["canal"])
+        self.assertRegex(canal, r"^descarga-[a-z0-9]{12}$")
+        rodar("CARTAO_A1", "A")
+        self.assertTrue(saiu[-1][1].startswith("A001: PODE FORMATAR") and not saiu[-1][2], saiu)
+        rodar("CARTAO_B1", "B", destinos=self.e.hds[:1])
+        self.assertTrue("NÃO FORMATE" in saiu[-1][1] and saiu[-1][2], saiu)
+        certo, d._executar = d._executar, lambda job: (_ for _ in ()).throw(d.Falhou("HD sumiu /Volumes/X"))
+        rodar("CARTAO_SA1", "SA")
+        d._executar = certo
+        self.assertTrue("NÃO FORMATE" in saiu[-1][1] and saiu[-1][2], saiu)
+        self.assertFalse([x for x in saiu if self.e.cfg["projeto"] in x[1] or "/Volumes" in x[1]])
+        j = d.Trabalho(self.e.cfg, self.e.plano("CARTAO_A2", "A"))
+        j.cancelar, n = True, len(saiu)
+        d.descarregar_e_avisar(j)
+        self.assertEqual(("cancelado", n), (j.status, len(saiu)))
+        d.mandar_aviso = lambda *a, **k: (_ for _ in ()).throw(d.Falhou("sem internet"))
+        self.assertTrue(rodar("CARTAO_SA1", "SA").resultado["pode_formatar"])  # sem internet a descarga vale igual
+        self.assertEqual({}, self.pedir("/api/aviso", {"ligar": False})["aviso"])
+
+    def test_ficha_grande_vai_para_o_fim_do_resumo(self):
+        self.e.descarregar("CARTAO_A1", "A")
+        rolos = [json.loads((self.e.rel[0] / "A001.json").read_text(encoding="utf-8"))]
+        for n, no_fim in ((12, False), (13, True)):
+            cfg = dict(self.e.cfg, ficha=[{"funcao": f"F{i}", "nome": f"Nome{i}"} for i in range(n)])
+            h = self.d.resumo_html(self.d.resumo_dados(rolos, DIARIA, cfg, {}))
+            self.assertEqual((no_fim, 1), (h.index("Nome0<") > h.index("Descargas"), h.count(f"Nome{n - 1}<")))
+
     def test_atualizar_espera_o_trabalho(self):
         self.assertIsNone(self.pedir("/api/estado")["nova"])
         self.assertIn("última versão", self.pedir("/api/atualizar", {})["erro"])

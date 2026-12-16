@@ -53,7 +53,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSAO = "1.20"
+VERSAO = "1.21"
 REPO = "lucasdomires/descarga"  # de onde vêm as atualizações
 BLOCO = 8 * 1024 * 1024
 MARGEM_LIVRE = 1024 ** 3  # 1 GB a mais do que o necessário em cada destino
@@ -166,6 +166,7 @@ def carregar_projeto(caminho: Path) -> dict:
     cfg["conferir_origem"] = bool(cfg.get("conferir_origem"))
     cfg.setdefault("especificacao", {})
     cfg["ficha"] = ficha_limpa(cfg.get("ficha"))
+    cfg["equipes"] = equipes_limpas(cfg.get("equipes"))
     cfg["virada"] = virada_ok(cfg.get("virada", VIRADA_PADRAO))
     cfg["_caminho"] = str(Path(caminho).expanduser().resolve())
     return cfg
@@ -295,7 +296,7 @@ def validar_projeto(novo: dict, antigo: dict | None, usados: set, forcar: bool =
     out = {"projeto": nome, "producao": str(novo.get("producao") or "").strip(), "pasta": pasta, "hash": alg,
            "copias_minimas": copias, "miniaturas": {"largura": largura, "janela": janela},
            "especificacao": {"video": video, "audio": audio}, "fontes": fontes, "ficha": ficha_limpa(novo.get("ficha")),
-           "conferir_origem": bool(novo.get("conferir_origem")),
+           "equipes": equipes_limpas(novo.get("equipes")), "conferir_origem": bool(novo.get("conferir_origem")),
            "virada": virada_ok(novo.get("virada", VIRADA_PADRAO))}
     return out
 
@@ -310,6 +311,25 @@ def ficha_limpa(lista) -> list:
         if fn and nm:
             out.append({"funcao": fn, "nome": nm})
     return out
+
+
+def equipes_limpas(lista) -> list:
+    """Equipes criadas na hora de identificar um cartão, além das que já vêm nas fontes."""
+    return list(dict.fromkeys(q for q in map(equipe_limpa, lista if isinstance(lista, list) else []) if q))
+
+
+def acrescentar(cfg: dict, fonte: dict | None = None, equipe: str = "") -> dict:
+    """Põe uma fonte ou uma equipe nova no projeto.json, sem mexer no que já existe."""
+    p = Path(cfg["_caminho"])
+    dados = {k: v for k, v in carregar_projeto(p).items() if not k.startswith("_")}
+    if fonte is not None:
+        dados["fontes"] = dados["fontes"] + [dict(fonte, id=fonte.get("rolo"))]
+    if equipe:
+        dados["equipes"] = dados["equipes"] + [equipe]
+    dados = validar_projeto(dados, None, set())
+    trazer_luts(dados, p.parent)
+    salvar_projeto(p, dados)
+    return carregar_projeto(p)
 
 
 def salvar_projeto(caminho: Path, dados: dict) -> None:
@@ -2051,6 +2071,9 @@ def resumo_html(R: dict) -> str:
     info = R["info"]
     n_dia = R["diaria"].split("_")[0]
     ficha = "".join(f"<div><span>{e(x['funcao'])}</span>{e(x['nome'])}</div>" for x in R["ficha"])
+    ficha_fim = ""
+    if len(R["ficha"]) > 12:  # equipe grande vai para o fim: a primeira página é do que foi copiado
+        ficha, ficha_fim = "", f"<h2>Ficha da produção</h2><div class=ficha>{ficha}</div>"
     for rot, k in (("Locação", "locacao"), ("Equipe", "equipe")):
         if info.get(k):
             ficha += f"<div><span>{rot}</span>{e(info[k])}</div>"
@@ -2136,7 +2159,7 @@ margin-top:20px}}.eqn{{margin:0 0 6px;color:#444}}.eq .nota p{{margin-bottom:6px
 <div class=d><b>{e(n_dia)}</b>{e(R['data'])}</div></header>
 <div class=ficha>{ficha}</div>{selo}<div class=cards>{cards}</div>{nota}
 {corpo}
-{als}<footer>{e(R['diaria'])} · gerado em {dt.datetime.now():%d/%m/%Y %H:%M} pelo Descarga {VERSAO} · o relatório
+{als}{ficha_fim}<footer>{e(R['diaria'])} · gerado em {dt.datetime.now():%d/%m/%Y %H:%M} pelo Descarga {VERSAO} · o relatório
 completo (frames, TC, notas do log) está em 00_RELATORIOS/RELATORIO_{e(R['diaria'])}.html nos HDs</footer></html>"""
 
 
@@ -4631,6 +4654,57 @@ def _baixar(url: str) -> bytes:
     return r.stdout
 
 
+def ler_aviso() -> dict:
+    """O canal do aviso no celular. É deste Mac, e não do projeto: quem sabe o canal lê os avisos."""
+    a = ler_json(pasta_global() / "aviso.json", {})
+    return a if isinstance(a, dict) and re.fullmatch(r"descarga-[a-z0-9]{12}", str(a.get("canal"))) else {}
+
+
+def ligar_aviso(ligar: bool) -> dict:
+    if ligar and not ler_aviso():
+        canal = "descarga-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(12))
+        gravar_json(pasta_global() / "aviso.json", {"canal": canal})
+    elif not ligar:
+        (pasta_global() / "aviso.json").unlink(missing_ok=True)
+    return ler_aviso()
+
+
+def mandar_aviso(canal: str, texto: str, urgente: bool = False, insistir: bool = False) -> None:
+    """Pelo ntfy.sh. insistir: a internet do set cai, tenta de novo por 10 minutos."""
+    corpo = json.dumps({"topic": canal, "title": "Descarga", "message": texto, "priority": 5 if urgente else 4})
+    r = subprocess.run(["curl", "-fsS", "--proto", "=https", "--connect-timeout", "8", "--max-time", "20",
+                        *(["--retry", "20", "--retry-all-errors", "--retry-delay", "30", "--retry-max-time", "600"]
+                          if insistir else []), "-d", "@-", "https://ntfy.sh"],
+                       input=corpo.encode(), capture_output=True)
+    if r.returncode:
+        raise Falhou("o aviso não saiu: " + r.stderr.decode(errors="replace").strip()[-200:])
+
+
+def liberado(job: Trabalho) -> bool:
+    return job.status == "ok" and bool((job.resultado or {}).get("pode_formatar"))
+
+
+def texto_aviso(job: Trabalho) -> str:
+    """Só cartão, tamanho e resultado: o nome do projeto não sai do Mac."""
+    p, pode = job.plano, liberado(job)
+    if pode:
+        return f"{p['rolo']}: PODE FORMATAR. {humano(p['bytes'])} em {duracao_txt(time.time() - job.t_inicio)}."
+    if job.status == "ok":
+        return f"{p['rolo']}: conferido, mas com poucas cópias. NÃO FORMATE ainda."
+    return f"{p['rolo']}: deu problema. NÃO FORMATE. Veja a mensagem no Mac."
+
+
+def descarregar_e_avisar(job: Trabalho) -> None:
+    executar(job)
+    a = ler_aviso()
+    if not a or job.status == "cancelado":  # quem cancelou está na frente do Mac
+        return
+    try:
+        mandar_aviso(a["canal"], texto_aviso(job), urgente=not liberado(job), insistir=True)
+    except (Falhou, OSError) as e:
+        job.evento(str(e))
+
+
 def _num_versao(v: str) -> tuple:
     m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", v or "")
     return tuple(int(x) for x in m[1].split(".")) if m else ()
@@ -4799,7 +4873,7 @@ def fazer_handler(est: Estado):
                     "diarias": sorted(diarias_existentes([raiz_destino(cfg, d) for d in est.prefs.get("destinos", [])
                                                           if Path(d).is_dir()]), reverse=True),
                     "chrome": bool(achar_chrome()), "resolve_job": est.rj, "frames_job": est.fj,
-                    "nova": est.nova and {k: est.nova[k] for k in ("versao", "pagina")}})
+                    "aviso": ler_aviso(), "nova": est.nova and {k: est.nova[k] for k in ("versao", "pagina")}})
             return self._resp(404, {"erro": "não existe"})
 
         def do_POST(self):
@@ -4841,10 +4915,27 @@ def fazer_handler(est: Estado):
                     est.prefs.setdefault("fonte_por_cartao", {})[vol.name] = plano["fonte"]["id"]
                 est.salvar_prefs()
                 est.job = Trabalho(cfg, plano)
-                threading.Thread(target=executar, args=(est.job,), daemon=True).start()
+                threading.Thread(target=descarregar_e_avisar, args=(est.job,), daemon=True).start()
                 return {"ok": True}
             if caminho in ("/api/salvar_projeto", "/api/abrir_projeto", "/api/novo_projeto") and ocupado:
                 raise Falhou("espere a descarga terminar para mexer no projeto")
+            if caminho == "/api/nova_fonte":  # vale durante a cópia: o trabalho que está rodando tem o projeto dele
+                f = b.get("fonte") or {}
+                est.usar(acrescentar(cfg, {k: f.get(k) for k in ("nome", "tipo", "rolo", "pasta", "curva", "equipe")}))
+                return {"ok": True, "id": est.cfg["fontes"][-1]["id"]}
+            if caminho == "/api/nova_equipe":
+                q = equipe_limpa(b.get("equipe"))
+                if not q:
+                    raise Falhou("escreva o nome ou o número da equipe")
+                est.usar(acrescentar(cfg, equipe=q))
+                return {"ok": True, "equipe": q}
+            if caminho == "/api/aviso":
+                if b.get("testar"):
+                    if not ler_aviso():
+                        raise Falhou("ligue o aviso primeiro")
+                    mandar_aviso(ler_aviso()["canal"], "Teste: o aviso do Descarga está funcionando.")
+                    return {"ok": True}
+                return {"ok": True, "aviso": ligar_aviso(bool(b.get("ligar")))}
             if caminho == "/api/salvar_projeto":
                 p = Path(cfg["_caminho"])
                 dados = validar_projeto(b.get("projeto") or {}, cfg, est.usados(), bool(b.get("forcar")))
@@ -5316,7 +5407,7 @@ button:focus-visible{outline:3px solid #a9d0ff;outline-offset:2px}
  <input id="origemManual" placeholder="/Volumes/Untitled">
  <h2 style="margin-top:20px">2 · O que é</h2>
  <div class="lin"><div><label class="f">Fonte</label><select id="fonte"></select></div>
- <div style="max-width:110px"><label class="f">Equipe</label><input id="equipe" maxlength="20" placeholder="nenhuma" list="dlEquipesC"><datalist id="dlEquipesC"></datalist></div></div>
+ <div style="max-width:170px"><label class="f">Equipe</label><select id="equipe"></select><datalist id="dlEquipesC"></datalist></div></div>
  <div class="lin" style="margin-top:8px"><div><label class="f">Data da diária <span id="dicaData" class="ajuda" style="font-weight:400"></span></label><input type="date" id="data"></div>
  <div style="max-width:110px"><label class="f">Diária nº</label><input type="number" id="ndiaria" min="1" placeholder="auto"></div>
  <div style="max-width:110px"><label class="f">Cartão nº</label><input type="number" id="ncartao" min="1" max="9999" placeholder="auto" title="Deixe vazio para o app numerar. Digite o número da etiqueta se ele sair diferente."></div></div>
@@ -5417,6 +5508,19 @@ function perguntar(titulo,textos,opcoes){
   document.addEventListener("keydown",tecla,true);document.body.append(veu);(bts[opcoes.findIndex(o=>o[0]==="nao")]||bts[0]).focus();
  });
 }
+// Janela com campos. salvar() devolve o texto do erro (a janela fica aberta) ou nada (fecha).
+function formulario(titulo,corpo,botao,salvar){
+ if(pgAberta)pgAberta.fechar(null);
+ const antes=document.activeElement,erro=el("p",{class:"erro",role:"alert"}),ok=el("button",{type:"submit"},botao);
+ const jan=el("form",{class:"jan",role:"dialog","aria-modal":"true","aria-label":titulo},el("h3",{},titulo),...corpo,erro,
+  el("div",{class:"acoes"},ok,el("button",{type:"button",class:"sec",onclick:()=>eu.fechar()},"Cancelar")));
+ const veu=el("div",{class:"veu"},jan);
+ const tecla=e=>{if(e.key==="Escape"){e.preventDefault();eu.fechar();return}if(e.key!=="Tab")return;
+  const c=[...jan.querySelectorAll("input,select,button")],i=c.indexOf(document.activeElement);e.preventDefault();c[(i+(e.shiftKey?-1:1)+c.length)%c.length].focus()};
+ const eu={tipo:"",fechar(){if(pgAberta!==eu)return;pgAberta=null;document.removeEventListener("keydown",tecla,true);veu.remove();if(antes&&antes.isConnected)antes.focus()}};
+ jan.onsubmit=async e=>{e.preventDefault();ok.disabled=true;try{const r=await salvar();if(r)erro.textContent=r;else eu.fechar()}catch(x){erro.textContent="o app não respondeu: "+x}ok.disabled=false};
+ pgAberta=eu;document.addEventListener("keydown",tecla,true);document.body.append(veu);jan.querySelector("input,select").focus();
+}
 // Aviso no canto: um por vez, fica até a pessoa fechar. acoes: [texto, função, classe]
 function avisar(tipo,titulo,texto,lista=[],acoes=[]){
  const box=$("avisos"),sai=()=>{box.innerHTML=""};box.innerHTML="";
@@ -5432,10 +5536,11 @@ async function atualizar(){
  $("esp").textContent=[P.producao,v.largura?v.largura+"x"+v.altura:null,v.fps?((FPS.find(x=>x[0]===v.fps)||[0,v.fps])[1])+" fps":null,(P.hash||"md5").toUpperCase()+(P.conferir_origem?" + cartão":""),E.ffprobe?"ffprobe ok":"sem ffprobe (relatório sem TC)"].filter(Boolean).join(" · ");
  $("minc").textContent=P.copias_minimas;
  $("bNova").hidden=!E.nova;if(E.nova)$("bNova").textContent="Atualizar para "+E.nova.versao;
- const sig=E.projeto_caminho+JSON.stringify(P.fontes);
- if(sig!==projSig){const ant=$("fonte").value;$("fonte").innerHTML="";for(const f of P.fontes)$("fonte").append(el("option",{value:f.id},f.nome));
+ const sig=E.projeto_caminho+JSON.stringify([P.fontes,P.equipes]);
+ if(sig!==projSig){const ant=$("fonte").value;$("fonte").innerHTML="";for(const f of P.fontes)$("fonte").append(el("option",{value:f.id},f.nome));$("fonte").append(el("option",{value:"+"},"+ Nova câmera, som ou outra fonte…"));
   if(P.fontes.some(f=>f.id===ant))$("fonte").value=ant;if(!projSig){$("data").value=E.hoje;dataMexida=false}projSig=sig;assinatura="";
-  $("dlEquipesC").innerHTML="";for(const q of [...new Set(P.fontes.map(f=>f.equipe).filter(Boolean))])$("dlEquipesC").append(el("option",{value:q}));equipeDaFonte()}
+  $("dlEquipesC").innerHTML="";for(const q of equipesP())$("dlEquipesC").append(el("option",{value:q}));
+  $("equipe").innerHTML="";for(const [v,x] of [["","nenhuma"],...equipesP().map(q=>[q,q]),["+","+ Nova equipe…"]])$("equipe").append(el("option",{value:v},x));equipeDaFonte()}
  if(E.hoje!==hojeVisto){if(!dataMexida&&$("data").value!==E.hoje){$("data").value=E.hoje;assinatura=""}hojeVisto=E.hoje}
  $("dicaData").textContent=P.virada?"· até as "+P.virada+"h conta o dia anterior":"";
  const assin=JSON.stringify(E.volumes.concat(E.extras||[]).map(v=>[v.caminho,v.tipo,v.livre==null?null:Math.round(v.livre/1e10)]));
@@ -5471,7 +5576,9 @@ function desenharDestinos(){
  if(!E.volumes.length&&!(E.extras||[]).length)box.append(el("p",{class:"num"},"Nenhum HD montado."));
 }
 function nCartao(){const n=$("ncartao").value.trim(),f=((E&&E.projeto.fontes)||[]).find(x=>x.id===$("fonte").value);return n&&f?f.rolo+n.padStart(3,"0"):null}
-function equipeDaFonte(){$("ncartao").value="";const f=((E&&E.projeto.fontes)||[]).find(x=>x.id===$("fonte").value);$("equipe").value=(f&&f.equipe)||""}
+const equipesP=()=>[...new Set([...E.projeto.fontes.map(f=>f.equipe),...(E.projeto.equipes||[])].filter(Boolean))];
+let fonteAntes="",equipeAntes="";  // para onde voltar se a pessoa abre "+ Nova…" e cancela
+function equipeDaFonte(){$("ncartao").value="";const f=((E&&E.projeto.fontes)||[]).find(x=>x.id===$("fonte").value);$("equipe").value=(f&&f.equipe)||"";fonteAntes=$("fonte").value;equipeAntes=$("equipe").value}
 async function planejar(){
  const o=origemAtual(),ds=destinosSel();plano=null;$("go").disabled=true;$("go").textContent="Descarregar";
  if(!o||!ds.length){$("prev").textContent="Escolha o cartão, a fonte e os destinos.";return}
@@ -5639,7 +5746,21 @@ const JAN=[["","quadro inteiro"],["1.7778","16:9 (1,78)"],["1.85","1,85"],["2","
 const TIPOS=[["camera","câmera"],["som","som"],["outro","outro"]];
 const MODELOS=["Sony FX3","Sony FX30","Sony FX6","Sony FX9","Sony A7S III","Sony Venice","Sony Burano","Canon C70","Canon C300 III","Canon R5 C","Blackmagic Pocket 6K","Blackmagic URSA","RED Komodo","ARRI Alexa Mini","DJI drone","GoPro","iPhone","Zoom F8n Pro","Zoom F6","MixPre-6","Sound Devices 833","Sound Devices 888","Tascam","Zoom H6","Fotos de cena","Celular"];
 let R=null,origIds=new Set(),pastaProjAuto=false;
-const FUNCOES=["Direção","Produção executiva","Direção de produção","Direção de fotografia","Câmera","Assistente de câmera","Som direto","Logger","DIT","Continuidade","Montagem"];
+const FUNCOES={
+ "Direção":["Direção","Codireção","1ª assistência de direção","2ª assistência de direção","3ª assistência de direção","Continuidade","Preparação de elenco","Direção de segunda unidade"],
+ "Roteiro e pesquisa":["Roteiro","Argumento","Pesquisa","Pesquisa de imagens","Entrevistas","Consultoria"],
+ "Produção":["Produção","Produção executiva","Coprodução","Produção associada","Direção de produção","Coordenação de produção","Produção de set","Produção local","Produção de locação","Produção de elenco","Assistência de produção","Platô","Administração","Controladoria","Assessoria jurídica"],
+ "Fotografia":["Direção de fotografia","Operação de câmera","Câmera","Segunda câmera","1ª assistência de câmera (foco)","2ª assistência de câmera","Assistente de câmera","Operação de Steadicam / gimbal","Operação de drone","Video assist","Fotografia still","Making of"],
+ "Material e dados":["Logger","DIT","Data manager","Data wrangler"],
+ "Elétrica e maquinária":["Gaffer","Eletricista","Assistência de elétrica","Maquinista-chefe","Maquinista","Assistência de maquinária","Gerador"],
+ "Som":["Som direto","Técnico de som","Microfonista","Assistência de som","Desenho de som","Edição de som","Edição de diálogos","Foley","Mixagem","Estúdio de som"],
+ "Arte":["Direção de arte","Cenografia","Produção de arte","Assistência de arte","Produção de objetos","Contrarregra","Cenotécnica","Efeitos especiais"],
+ "Figurino e caracterização":["Figurino","Assistência de figurino","Camareira / camareiro","Maquiagem","Cabelo","Caracterização"],
+ "Elenco e participação":["Elenco","Personagem","Participação","Narração","Figuração","Dublê"],
+ "Música":["Trilha sonora original","Direção musical","Supervisão musical","Músicos"],
+ "Montagem e finalização":["Montagem","Edição","Assistência de montagem","Coordenação de pós-produção","Supervisão de pós-produção","Correção de cor","Conformação","Efeitos visuais","Motion design","Design gráfico e créditos","Legendagem","Audiodescrição","Libras","Masterização / DCP"],
+ "Logística e apoio":["Transporte","Motorista","Alimentação","Segurança","Saúde no set","Guia / mediação local","Tradução"],
+ "Lançamento":["Distribuição","Assessoria de imprensa","Comunicação","Redes sociais","Cartaz e identidade visual","Acessibilidade","Produção de impacto"]};
 function secFicha(){
  if(!R.ficha||!R.ficha.length)R.ficha=["Direção","Direção de fotografia","Som direto","Logger"].map(f=>({funcao:f,nome:""}));
  const lista=el("div",{});
@@ -5647,10 +5768,14 @@ function secFicha(){
   inp(x.funcao,v=>x.funcao=v,{list:"dlFuncoes",placeholder:"função"}),inp(x.nome,v=>x.nome=v,{placeholder:"nome"}),
   el("button",{class:"sec",title:"Tirar esta linha",onclick:()=>{R.ficha.splice(i,1);desenha()}},"×"))))};
  desenha();
+ const mais=f=>{R.ficha.push({funcao:f,nome:""});desenha();lista.lastChild.querySelectorAll("input")[f?1:0].focus()};
+ const add=el("select",{style:"max-width:320px","aria-label":"Adicionar função"},el("option",{value:""},"+ Adicionar função…"));
+ for(const g in FUNCOES)add.append(el("optgroup",{label:g},...FUNCOES[g].map(f=>el("option",{value:f},f))));
+ add.onchange=()=>{const f=add.value;add.value="";if(f)mais(f)};
  return el("section",{},el("h2",{},"Ficha da produção"),
   el("p",{class:"ajuda"},"Vai no cabeçalho dos relatórios da diária; logger e DIT também assinam o ASC MHL. Linha sem nome não é salva."),
-  el("datalist",{id:"dlFuncoes"},...FUNCOES.map(f=>el("option",{value:f}))),lista,
-  el("div",{class:"acoes"},el("button",{class:"sec",onclick:()=>{R.ficha.push({funcao:"",nome:""});desenha()}},"+ função")));
+  el("datalist",{id:"dlFuncoes"},...Object.values(FUNCOES).flat().map(f=>el("option",{value:f}))),lista,
+  el("div",{class:"acoes"},add,el("button",{class:"sec",onclick:()=>mais("")},"+ Outra função")));
 }
 const nomeP=s=>String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").toUpperCase().replace(/[^A-Z0-9_-]+/g,"_").replace(/_+/g,"_").replace(/^[_-]+|[_-]+$/g,"");
 function inp(val,on,a={}){const i=el("input",a);i.value=val==null?"":val;i.oninput=()=>on(i.value,i);return i}
@@ -5660,19 +5785,32 @@ function travada(f){return origIds.has(f.id)&&(E.usados||[]).includes(f.id)}
 function pastaAuto(f){
  const m=nomeP(String(f.nome||"").replace(/^(cam|câmera|camera)\s+[a-z]{1,2}\b\s*[·:\-]?\s*/i,"").replace(/^(som|som direto)\b\s*[·:\-]?\s*/i,"").replace(/^(sony|canon|blackmagic|arri|red|dji|sound devices|zoom|panasonic|nikon)\s+/i,""));
  if(f.tipo==="camera")return "01_CAMERAS/CAM_"+f.rolo+(m?"_"+m:"");
- if(f.tipo==="som")return R.fontes.filter(x=>x.tipo==="som").length>1?"02_SOM-DIRETO/SOM_"+f.rolo+(m&&m!=="DIRETO"?"_"+m:""):"02_SOM-DIRETO";
+ if(f.tipo==="som")return (R?R.fontes:[...E.projeto.fontes,f]).filter(x=>x.tipo==="som").length>1?"02_SOM-DIRETO/SOM_"+f.rolo+(m&&m!=="DIRETO"?"_"+m:""):"02_SOM-DIRETO";
  return "03_OUTROS/"+(m||f.rolo);
 }
-function prefLivre(tipo){const usa=new Set(R.fontes.map(f=>f.rolo));
+function prefLivre(tipo){const usa=new Set((R||E.projeto).fontes.map(f=>f.rolo));
  const c=tipo==="camera"?"ABCDEGHJKLMNPQRTUVWXYZ".split(""):tipo==="som"?["SD","SA","SB","SC","SE","SF","SG"]:["F","FT","CL","OU","X","Y"];return c.find(x=>!usa.has(x))||""}
 function fmtAudio(a){return a.codec==="pcm_f32le"?"32f":(a.bits?String(a.bits):"")}
 function abrirEditor(){
  if(!E)return;if(E.job&&E.job.fase!=="fim"){alert("Espere a descarga terminar para mexer no projeto.");return}
  R=JSON.parse(JSON.stringify(E.projeto));R.especificacao=R.especificacao||{};R.especificacao.video=R.especificacao.video||{};
- R.especificacao.audio=R.especificacao.audio||{};R.miniaturas=R.miniaturas||{largura:480};
+ R.especificacao.audio=R.especificacao.audio||{};R.miniaturas=R.miniaturas||{largura:480};R.equipes=R.equipes||[];
  for(const f of R.fontes)f.curva=f.curva||"";
  origIds=new Set(R.fontes.map(f=>f.id));pastaProjAuto=R.pasta===nomeP(R.projeto)&&!(E.usados||[]).length;
  document.querySelector("main").hidden=true;$("editor").hidden=false;desenharEditor();window.scrollTo(0,0);
+}
+function secAviso(){
+ const s=el("section",{},el("h2",{},"Aviso no celular")),corpo=el("div",{});s.append(corpo);
+ const pedir=async(b,bt)=>{bt.disabled=true;const r=await api("/api/aviso",b);bt.disabled=false;if(r.erro){alert(r.erro);return null}if("aviso" in r)E.aviso=r.aviso;return r};
+ const desenha=()=>{corpo.innerHTML="";const c=(E.aviso||{}).canal;
+  corpo.append(el("p",{class:"ajuda"},"Quando a descarga termina, ou dá problema, chega um aviso no celular pelo app gratuito ntfy. Vai só o número do cartão, o tamanho e o resultado. Precisa de internet no Mac e vale para todos os projetos deste Mac."));
+  if(!c){const b=el("button",{onclick:async()=>{if(await pedir({ligar:true},b))desenha()}},"Ligar o aviso");corpo.append(el("div",{class:"acoes"},b));return}
+  const bc=el("button",{class:"sec",onclick:()=>{copiar(c);avisoBotao(bc,"Copiado")}},"Copiar o canal");
+  const bt=el("button",{onclick:async()=>{if(await pedir({testar:true},bt))avisoBotao(bt,"Enviado: veja o celular")}},"Mandar um teste");
+  const bd=el("button",{class:"sec",onclick:async()=>{if(await pedir({ligar:false},bd))desenha()}},"Desligar");
+  corpo.append(el("p",{},"1. Instale o app ntfy no celular (App Store ou Google Play). 2. Toque em + e assine este canal: ",el("b",{style:"user-select:text;font-size:20px"},c)),
+   el("p",{class:"ajuda"},"Quem mais precisar do aviso assina o mesmo canal. Trate como senha: quem tem o canal lê os avisos."),el("div",{class:"acoes"},bt,bc,bd))};
+ desenha();return s;
 }
 function fecharEditor(){R=null;$("editor").hidden=true;$("editor").innerHTML="";document.querySelector("main").hidden=false}
 function desenharEditor(){
@@ -5732,7 +5870,8 @@ function desenharEditor(){
  fs.append(el("div",{class:"acoes"},el("button",{class:"sec",onclick:()=>add("camera")},"+ Câmera"),el("button",{class:"sec",onclick:()=>add("som")},"+ Som"),el("button",{class:"sec",onclick:()=>add("outro")},"+ Outro (fotos, celular, drone…)")));
  if((E.luts_resolve||[]).length)fs.append(el("p",{class:"ajuda"},"As LUTs \"DaVinci\" levam o log da câmera para Rec.709. A escolhida é copiada para a pasta do projeto ao salvar e vale para os próximos frames."));
  if(!(E.luts||[]).length)fs.append(el("p",{class:"ajuda"},"Para usar uma LUT de set no frame do relatório, ponha o arquivo .cube na pasta do projeto ("+E.projeto_caminho.split("/").slice(0,-1).join("/")+") e abra o editor de novo."));
- box.append(fs);
+ fs.append(el("div",{style:"max-width:520px;margin-top:14px"},campo("Outras equipes do projeto, separadas por vírgula",inp(R.equipes.join(", "),v=>R.equipes=v.split(",")))));
+ box.append(fs);box.append(secAviso());
  box.append(el("section",{},el("div",{class:"acoes",style:"margin-top:0"},el("button",{onclick:()=>salvarProjeto(false)},"Salvar projeto"),el("button",{class:"sec",onclick:fecharEditor},"Cancelar")),
   el("p",{class:"ajuda"},"Salva em "+E.projeto_caminho+". A versão anterior fica ao lado, como projeto.json.anterior.")));
 }
@@ -5757,6 +5896,27 @@ function escolher(modo){
  const c=prompt(modo==="novo"?"Pasta do projeto novo (ex.: /Users/eu/Projetos/MEU_DOC):":"Caminho do projeto.json (ou da pasta do projeto):");
  if(c)(modo==="novo"?projetoNovo:projetoAbrir)(c.trim());
 }
+// Câmera, som ou equipe que apareceu no meio do projeto: fica salva no projeto.json
+function novaFonte(){
+ const f={nome:"",tipo:"camera",rolo:prefLivre("camera"),curva:"",equipe:""};let pMexido=false,cMexida=false;
+ const pI=inp(f.rolo,(v,i)=>{f.rolo=v.toUpperCase().replace(/[^A-Z]/g,"").slice(0,2);i.value=f.rolo;pMexido=true},{maxlength:"2"});
+ const cS=sel([["","nenhuma"],["slog3","S-Log3 → 709 (Sony)"],["clog2","Canon Log 2 → 709 (Canon)"],...(E.luts||[]).map(l=>[l,"LUT "+l])],"",v=>{f.curva=v;cMexida=true});
+ const cC=campo("Curva do frame no relatório",cS);
+ const nI=inp("",v=>{f.nome=v;if(!cMexida&&f.tipo==="camera"){f.curva=/sony|fx\d|a7s|venice|burano/i.test(v)?"slog3":/canon|eos|\bc\d00/i.test(v)?"clog2":"";cS.value=f.curva}},{list:"modelosN",placeholder:"ex.: CAM D · Sony FX3",maxlength:"80"});
+ const tS=sel(TIPOS,f.tipo,v=>{f.tipo=v;if(!pMexido){f.rolo=prefLivre(v);pI.value=f.rolo}cC.hidden=v!=="camera";if(v!=="camera"){f.curva="";cS.value=""}});
+ const eI=inp("",v=>f.equipe=v.trim(),{maxlength:"20",placeholder:"nenhuma",list:"dlEquipesC"});
+ formulario("Nova fonte no projeto",[el("div",{class:"lin"},campo("Tipo",tS),campo("Prefixo do rolo",pI)),campo("Nome",nI),
+  el("datalist",{id:"modelosN"},...MODELOS.map(m=>el("option",{value:m}))),cC,campo("Equipe (escolha ou digite uma nova)",eI),
+  el("p",{class:"ajuda"},"Fica salva no projeto e aparece nos próximos cartões.")],"Adicionar",async()=>{
+  if(!f.nome.trim())return "Dê um nome para a fonte.";
+  const r=await api("/api/nova_fonte",{fonte:{...f,pasta:pastaAuto(f)}});if(r.erro)return r.erro;
+  await atualizar();$("fonte").value=r.id;equipeDaFonte();planejar()});
+}
+$("equipe").onchange=()=>{if($("equipe").value!=="+"){equipeAntes=$("equipe").value;return planejar()}$("equipe").value=equipeAntes;
+ const i=el("input",{maxlength:"20",placeholder:"ex.: 3 ou Drone"});
+ formulario("Nova equipe no projeto",[campo("Número ou nome",i),el("p",{class:"ajuda"},"Fica salva no projeto e aparece nos próximos cartões. Este cartão já vai com ela.")],"Adicionar",async()=>{
+  const f=$("fonte").value,n=$("ncartao").value,r=await api("/api/nova_equipe",{equipe:i.value});if(r.erro)return r.erro;
+  await atualizar();$("fonte").value=f;equipeDaFonte();$("ncartao").value=n;$("equipe").value=equipeAntes=r.equipe;planejar()})};
 $("bNova").onclick=async()=>{
  const n=E.nova,r=await perguntar("Atualizar para a "+n.versao+"?",["Você está na "+E.versao+". O app baixa a versão nova do GitHub, confere e troca. A versão de agora fica guardada.","Evite atualizar no meio de uma diária."],
   [["nao","Agora não","sec"],["ver","Ver o que mudou","sec"],["sim","Atualizar"]]);
@@ -5853,8 +6013,8 @@ $("dCopiar").onclick=async()=>{if(!await salvarDiaria())return;await copiar($("d
 $("dMostrar").onclick=()=>dPdfs.length&&api("/api/abrir",{caminho:dPdfs[0],revelar:true}).then(r=>r.erro&&alert(r.erro));
 $("refazer").onclick=async()=>{const r=await api("/api/refazer",{});alert(r.erro||(r.feitos.length?(r.copiados.length?"Planilhas de log atualizadas:\n"+r.copiados.join("\n")+"\n\n":"")+"Relatórios refeitos:\n"+r.feitos.join("\n"):"Nenhuma diária nos destinos marcados."))};
 $("addExtra").onclick=async()=>{const c=$("extra").value.trim();const r=await api("/api/extra",{caminho:c});if(r.erro)return alert(r.erro);$("extra").value="";tocou=true;novoExtra=c;assinatura="";await atualizar();novoExtra=null;planejar()};
-for(const id of ["data","ndiaria","ncartao","equipe"])$(id).onchange=planejar;
-$("fonte").onchange=()=>{equipeDaFonte();planejar()};
+for(const id of ["data","ndiaria","ncartao"])$(id).onchange=planejar;
+$("fonte").onchange=async()=>{if($("fonte").value==="+"){$("fonte").value=fonteAntes;return novaFonte()}equipeDaFonte();planejar()};
 $("data").addEventListener("change",()=>{dataMexida=$("data").value!==E.hoje});
 $("origemManual").onchange=()=>{origem=null;desenharOrigens();planejar()};
 setInterval(async()=>{const antes=assinatura;await atualizar();

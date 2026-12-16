@@ -1,9 +1,9 @@
 # Descarga
 
 App de descarga de cartões para o set, no Mac. Copia cada cartão (câmera, som, fotos) para **dois ou mais HDs ao mesmo tempo**, relê tudo do disco
-para conferir por hash e organiza a diária em pastas, com relatórios. Funciona sem internet: ela só serve para saber se há versão nova.
+para conferir por hash e organiza a diária em pastas, com relatórios. Funciona sem internet: ela só serve para saber se há versão nova e para o aviso no celular.
 
-> **Versão 1.20, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
+> **Versão 1.21, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
 > Resolve aberto. Antes de levar para o set, faça uma descarga de ensaio, com um cartão que já tenha cópia segura.
 
 ## O que faz
@@ -14,6 +14,7 @@ para conferir por hash e organiza a diária em pastas, com relatórios. Funciona
 - **Relatórios da diária:** um frame por clipe, TC, notas do log, resumo em PDF, folha de frames e frames com burn-in.
 - **Leva para a edição:** bins e timeline sincronizada pelo som no DaVinci Resolve Studio, ou XML para o Premiere.
 - **Duas equipes no mesmo dia**, cada uma com a sua câmera e o seu som.
+- **Avisa no celular** quando a cópia termina ou dá problema.
 
 ## Instalar
 
@@ -44,7 +45,7 @@ Ao abrir com internet, o app pergunta ao GitHub qual é a última versão. Se ho
 janela. Nada muda sem o seu clique. O app baixa a versão nova, confere e troca; depois é só fechar e abrir. A anterior fica guardada em
 `~/Library/Application Support/Descarga/versao_anterior/`: para voltar, ponha esse `Descarga.app` no lugar do novo.
 
-Não atualize no meio de uma diária. Nenhum dado do projeto é enviado.
+Não atualize no meio de uma diária. Essa consulta não envia nenhum dado do projeto.
 
 ## Criar o projeto
 
@@ -54,6 +55,17 @@ Abra o app e escolha **Novo projeto**. No editor, preencha o nome, a pasta nos H
 
 Para câmera em log, escolha a curva na fonte: `slog3`, `clog2` ou uma LUT `.cube` posta na pasta do projeto. Ela só muda os frames dos
 relatórios, nunca a mídia.
+
+Apareceu câmera, gravador ou equipe nova no meio do projeto? Na tela do cartão, escolha **+ Nova câmera, som ou outra fonte…** ou **+ Nova equipe…**.
+Fica salva no projeto, e dá para fazer durante uma cópia.
+
+## Aviso no celular
+
+Em **Projeto… › Aviso no celular**, clique em **Ligar o aviso**. Instale o app gratuito [ntfy](https://ntfy.sh) no celular (iPhone ou Android), assine o
+canal que aparece na tela e clique em **Mandar um teste**. Quem mais precisar do aviso assina o mesmo canal.
+
+A mensagem passa pelo servidor do ntfy e leva só o número do cartão, o tamanho e o resultado, nunca o nome do projeto. Trate o canal como senha. O aviso
+não substitui a tela: se ele não chegar, confira no Mac, e só formate com o **PODE FORMATAR**.
 
 ## Rotina com cada cartão
 
@@ -134,7 +146,7 @@ ditto -c -k --keepParent pronto/Descarga.app pronto/Descarga.app.zip
 ```
 
 ```bash
-gh release create v1.20 pronto/Descarga.app.zip --title "Descarga 1.20" --notes "O que mudou"
+gh release create v1.21 pronto/Descarga.app.zip --title "Descarga 1.21" --notes "O que mudou"
 ```
 
 ## Como foi feito
