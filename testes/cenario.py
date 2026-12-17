@@ -91,6 +91,7 @@ class Ensaio:
         self.d, self.pasta, self.cartoes = carregar(arquivo), pasta, cartoes
         relogio = itertools.count()  # um minuto por consulta: o histórico ordena pela hora do fim
         self.d.agora = lambda: str(dt.datetime(2026, 3, 10, 12) + dt.timedelta(minutes=next(relogio)))
+        self.d.disco_de = str  # as pastas de teste estão todas no mesmo disco: cada uma faz de conta que é um HD
         self.hds = [pasta / "HD1", pasta / "HD2"]
         for h in self.hds:
             h.mkdir(parents=True)

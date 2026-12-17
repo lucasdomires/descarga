@@ -3,7 +3,7 @@
 App de descarga de cartões para o set, no Mac. Copia cada cartão (câmera, som, fotos) para **dois ou mais HDs ao mesmo tempo**, relê tudo do disco
 para conferir por hash e organiza a diária em pastas, com relatórios. Funciona sem internet: ela só serve para saber se há versão nova e para o aviso no celular.
 
-> **Versão 1.21, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
+> **Versão 1.24, em teste.** Passou pelos testes automáticos, com cartões simulados. Ainda não foi usada com cartão e HD de verdade, nem com o
 > Resolve aberto. Antes de levar para o set, faça uma descarga de ensaio, com um cartão que já tenha cópia segura.
 
 ## O que faz
@@ -11,9 +11,12 @@ para conferir por hash e organiza a diária em pastas, com relatórios. Funciona
 - **Copia e confere:** XXH64, MD5, SHA-1, SHA-256 ou SHA-512, com releitura dos HDs e, por opção, do próprio cartão. Grava ASC MHL (com XXH64, MD5 ou SHA-1).
 - **Nunca sobrescreve mídia.** Uma cópia interrompida pode ser retomada.
 - **Numera os cartões** pela fonte (A001, SD001…) e reconhece cartão já descarregado.
+- **Reconhece a câmera** pelo modelo e pela letra dos clipes, tira a data da diária da gravação e só copia o que não bate depois da sua confirmação.
+- **Conserta depois:** confere os HDs de novo, muda um cartão de diária e marca arquivos retirados, sem tocar na mídia.
 - **Relatórios da diária:** um frame por clipe, TC, notas do log, resumo em PDF, folha de frames e frames com burn-in.
 - **Leva para a edição:** bins e timeline sincronizada pelo som no DaVinci Resolve Studio, ou XML para o Premiere.
 - **Duas equipes no mesmo dia**, cada uma com a sua câmera e o seu som.
+- **Modo claro e escuro:** segue o Mac, ou fica no que você escolher no alto da janela.
 - **Avisa no celular** quando a cópia termina ou dá problema.
 
 ## Instalar

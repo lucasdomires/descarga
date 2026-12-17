@@ -38,6 +38,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSAO = "1.21"
+VERSAO = "1.24"
 REPO = "lucasdomires/descarga"  # de onde vêm as atualizações
 BLOCO = 8 * 1024 * 1024
 MARGEM_LIVRE = 1024 ** 3  # 1 GB a mais do que o necessário em cada destino
@@ -120,10 +121,24 @@ def sincronizar_disco(f) -> None:
 
 
 def gravar_json(p: Path, dados) -> None:
+    """Troca o arquivo de uma vez, só depois de o disco confirmar. Um que estava danificado fica guardado ao lado."""
     tmp = p.with_name(p.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(dados, f, ensure_ascii=False, indent=1)
+        sincronizar_disco(f)
+    if json_danificado(p):
+        os.replace(p, p.with_name(f"{p.stem}_danificado_{time.time_ns()}{p.suffix}"))
     os.replace(tmp, p)
+
+
+def json_danificado(p: Path) -> bool:
+    """O arquivo existe, mas não dá para ler (HD tirado sem ejetar, disco com defeito)."""
+    try:
+        return not isinstance(json.loads(p.read_bytes()), dict)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
 
 
 def ler_json(p: Path, padrao):
@@ -578,17 +593,24 @@ def xxh64_ok() -> bool:
 # ───────────────────────────── cartão ─────────────────────────────
 
 def listar(origem: Path) -> list:
-    """Arquivos do cartão (caminhos relativos), sem lixo de sistema."""
+    """Arquivos do cartão (caminhos relativos), sem lixo de sistema. O que não dá para ler para tudo: pular calado deixaria
+    clipe fora da cópia e o cartão liberado."""
+    def ilegivel(e: OSError):
+        raise Falhou(f"não consigo ler {e.filename} no cartão ({e.strerror}). Não copio nada pela metade: confira o leitor e o cabo. "
+                     "NÃO FORMATE este cartão")
     out = []
-    for raiz, dirs, arqs in os.walk(origem):
+    for raiz, dirs, arqs in os.walk(origem, onerror=ilegivel):
         dirs[:] = sorted(d for d in dirs if d not in IGNORAR and not d.startswith("."))
         for a in sorted(arqs):
             if a in IGNORAR or a.startswith("."):
                 continue
             p = Path(raiz) / a
-            if p.is_symlink() or not p.is_file():
-                continue
-            out.append(p.relative_to(origem))
+            try:
+                comum = stat.S_ISREG(p.lstat().st_mode)
+            except OSError as e:
+                ilegivel(e)
+            if comum:
+                out.append(p.relative_to(origem))
     return out
 
 
@@ -660,9 +682,12 @@ def volumes(cfg: dict) -> list:
             try:
                 rs = raiz_sony(v)
                 clip = next((rs / n for n in ("CLIP", "Clip") if (rs / n).is_dir()), rs / "CLIP")
-                m = next((RE_REEL.match(x.name) for x in sorted(clip.iterdir()) if RE_REEL.match(x.name)), None)
+                m = next((RE_LETRA.match(x.name) for x in sorted(clip.iterdir()) if RE_LETRA.match(x.name)), None)
                 if m:
                     item["letra"] = m.group(1).upper()
+                f = sugerir_fonte(cfg, _modelo_do_volume(str(clip), clip.stat().st_mtime), item.get("letra", ""))
+                if f:
+                    item["fonte"] = f
             except OSError:
                 pass
         out.append(item)
@@ -670,7 +695,123 @@ def volumes(cfg: dict) -> list:
     return out
 
 
+# ───────────────────────────── de quem é o cartão ─────────────────────────────
+
+@functools.lru_cache(maxsize=32)
+def _modelo_do_volume(clip: str, mtime: float) -> str:
+    """O modelo da câmera no primeiro XML da pasta de clipes. A tela pergunta a cada 1,5 s: só relê se a pasta mudar."""
+    x = next((x for x in sorted(Path(clip).glob("*M01.XML")) if not x.name.startswith(".")), None)
+    return xml_sony(x.with_name(x.name[:-7] + ".MP4")).get("camera", "") if x else ""
+
+
+def fontes_do_modelo(cfg: dict, modelo: str) -> list:
+    """As câmeras do projeto que podem ter gravado com este modelo: pelo nome da fonte (ILME-FX30 → "CAM B · Sony FX30") ou,
+    sem nome que sirva, pelo que já entrou no projeto. O número de série não ajuda: a FX30 grava 4294967295."""
+    if not modelo:
+        return []
+    cams = [f for f in cfg["fontes"] if f["tipo"] == "camera"]
+    curto = re.sub(r"^IL[MC]E-", "", modelo.strip().upper())
+    for nome in dict.fromkeys((curto, re.sub(r"(?<=\d)[A-Z]$", "", curto))):  # FX3A é uma FX3
+        achadas = [f for f in cams if re.search(rf"(?<![A-Z0-9]){re.escape(nome)}(?![A-Z0-9])", f["nome"].upper())]
+        if achadas:
+            return achadas
+    antes = {e["fonte"] for e in numeracao(cfg).values() if e.get("camera") == modelo}
+    return [f for f in cams if f["id"] in antes]
+
+
+def sugerir_fonte(cfg: dict, modelo: str, letra: str) -> str | None:
+    """A fonte do cartão: a única do modelo; com duas iguais, a da letra do clipe; sem modelo, a da letra."""
+    do_modelo = fontes_do_modelo(cfg, modelo)
+    if len(do_modelo) == 1:
+        return do_modelo[0]["id"]
+    return next((f["id"] for f in do_modelo or [f for f in cfg["fontes"] if f["tipo"] == "camera"]
+                 if letra and f["rolo"].upper() == letra), None)
+
+
+RE_LETRA = re.compile(r"^([A-Z])\d{3}[CL]\d{3}", re.I)  # a FX30 também escreve B003L001; só serve para a letra, não para o número
+_OLHADOS: dict = {}
+
+
+def olhar_cartao(org: Path, arquivos: list, imp: str, virada: int) -> dict:
+    """O que os clipes dizem do cartão: {modelo, letra, dias: {arquivo: data da diária}, video, audio}. A data sai do XML da
+    câmera ou, sem ele, da data do arquivo."""
+    if (imp, virada) in _OLHADOS:
+        return _OLHADOS[imp, virada]
+    modelos, letras, dias, n = Counter(), Counter(), {}, Counter()
+    for a in arquivos:
+        ext = a.suffix.lower()
+        if ext not in EXT_VIDEO | EXT_AUDIO:
+            continue
+        n["video" if ext in EXT_VIDEO else "audio"] += 1
+        x = xml_sony(org / a) if ext in EXT_VIDEO else {}
+        if x.get("camera"):
+            modelos[x["camera"]] += 1
+        if ext in EXT_VIDEO and (m := RE_LETRA.match(a.name)):
+            letras[m.group(1).upper()] += 1
+        try:
+            q = dt.datetime.fromisoformat((x.get("criado") or "")[:19])
+        except ValueError:
+            q = dt.datetime.fromtimestamp((org / a).stat().st_mtime)
+        dias[a.as_posix()] = q.date() - dt.timedelta(days=1) if q.hour < virada else q.date()
+    out = {"modelo": modelos.most_common(1)[0][0] if modelos else "", "letra": letras.most_common(1)[0][0] if letras else "",
+           "dias": dias, "video": n["video"], "audio": n["audio"]}
+    if len(_OLHADOS) > 50:
+        _OLHADOS.clear()
+    _OLHADOS[imp, virada] = out
+    return out
+
+
+def relatorios_dos_rolos(raizes: list):
+    """(HD, diária, caminho, conteúdo) do JSON de cada cartão, em todos os HDs."""
+    for r in raizes:
+        for dia in sorted(diarias_existentes([r])):
+            for j in sorted((r / dia / PASTA_REL).glob("*.json")):
+                d = ler_json(j, None)
+                if d and "entrada" in d:
+                    yield r, dia, j, d
+
+
+def clipes_conhecidos(raizes: list, imp: str = "", rolo: str = "") -> dict:
+    """{(nome, tamanho): {(conferência, hash): cartão}} da mídia já copiada e conferida, menos a deste cartão."""
+    out = {}
+    for _, _, _, d in relatorios_dos_rolos(raizes):
+        en = d["entrada"]
+        if en["rolo"] == rolo or (imp and en.get("impressao") == imp):
+            continue
+        for c in d.get("clipes") or []:
+            a = Path(c["arquivo"])
+            if c.get("ok") and not fora(c) and a.suffix.lower() in EXT_VIDEO | EXT_AUDIO:
+                out.setdefault((a.name.lower(), c["bytes"]), {})[en["alg"], c["hash"]] = en["rolo"]
+    return out
+
+
+def fora(c: dict) -> str:
+    """Por que o clipe não entra nos relatórios, no log nem na timeline ("" se entra)."""
+    if c.get("retirado"):
+        return "retirado: " + c["retirado"]["motivo"]
+    return f"repetido do {c['repetido']}" if c.get("repetido") else ""
+
+
+def fora_txt(clipes: list) -> str:
+    """'40 repetidos do B002 · 2 retirados: teste de lente'."""
+    return " · ".join(f"{n} {re.sub('^(repetido|retirado)', lambda m: m.group(1) + ('s' if n > 1 else ''), motivo)}"
+                      for motivo, n in Counter(fora(c) for c in clipes).most_common())
+
+
 # ───────────────────────────── diária e rolos ─────────────────────────────
+
+def disco_de(r: Path) -> str:
+    """O disco onde a pasta está. shortcut: duas partições do mesmo HD contam como dois discos; perguntar ao diskutil se aparecer."""
+    try:
+        return str(r.stat().st_dev)
+    except OSError:
+        return str(r)
+
+
+def n_discos(raizes: list) -> int:
+    """Quantas cópias são de verdade: duas pastas no mesmo disco morrem juntas e contam como uma."""
+    return len({disco_de(r) for r in raizes})
+
 
 def nome_diaria(n: int, data: dt.date) -> str:
     return f"D{n:02d}_{data:%y%m%d}"
@@ -689,8 +830,14 @@ def diarias_existentes(raizes: list) -> dict:
     return out
 
 
-def sugerir_diaria(raizes: list, data: dt.date) -> int:
-    ex = diarias_existentes(raizes)
+def diarias_vistas(raizes: list, mem: dict) -> dict:
+    """As diárias dos HDs e as que só este Mac conhece (estão em HDs que não estão aqui)."""
+    nomes = {e.get("diaria") or "" for e in mem.values()}
+    return {**{n: (int(m.group(1)), m.group(2)) for n in nomes if (m := RE_DIARIA.match(n))}, **diarias_existentes(raizes)}
+
+
+def sugerir_diaria(raizes: list, data: dt.date, mem: dict) -> int:
+    ex = diarias_vistas(raizes, mem)
     alvo = f"{data:%y%m%d}"
     for nome, (n, d) in ex.items():
         if d == alvo:
@@ -698,14 +845,49 @@ def sugerir_diaria(raizes: list, data: dt.date) -> int:
     return max([n for n, _ in ex.values()], default=0) + 1
 
 
+def indice_do_hd(r: Path) -> dict:
+    """O descargas.json de um HD. Danificado: refeito pelos relatórios dos cartões."""
+    p = r / PASTA_INDICE / "descargas.json"
+    if json_danificado(p):
+        return {"rolos": {d["entrada"]["rolo"]: d["entrada"] for _, _, _, d in relatorios_dos_rolos([r])}}
+    return {"rolos": {}, **ler_json(p, {})}
+
+
 def ler_indice(raizes: list) -> dict:
     """Índice de todos os destinos juntos: {rolo: entrada}. Em conflito, vale a entrada mais recente."""
     rolos = {}
     for r in raizes:
-        for rolo, e in ler_json(r / PASTA_INDICE / "descargas.json", {}).get("rolos", {}).items():
+        for rolo, e in indice_do_hd(r)["rolos"].items():
             if rolo not in rolos or e.get("fim", "") > rolos[rolo].get("fim", ""):
                 rolos[rolo] = e
     return rolos
+
+
+def numeracao(cfg: dict) -> dict:
+    """{cartão: {fonte, diaria, impressao, fim}} de tudo o que este Mac já viu do projeto. Fica em numeracao.json, ao lado
+    do projeto.json: num HD novo a numeração segue, sem precisar dos HDs antigos."""
+    return dict(ler_json(Path(cfg["_caminho"]).with_name("numeracao.json"), {}).get(cfg["pasta"], {}))
+
+
+def guardar_numeracao(cfg: dict, raizes: list, trocados: dict | None = None) -> dict:
+    """Junta à numeração do Mac os cartões destes HDs. trocados: {número que deixou de valer: impressão do cartão}."""
+    mem = numeracao(cfg)
+    antes = dict(mem)
+    for k, imp in (trocados or {}).items():
+        if k in mem and mem[k].get("impressao") == imp:
+            del mem[k]
+    for k, e in ler_indice(raizes).items():
+        if e.get("status") != "cancelado" and (k not in mem or e.get("fim", "") > mem[k].get("fim", "")):
+            mem[k] = {c: e.get(c, "") for c in ("fonte", "diaria", "impressao", "fim")}
+            if e.get("camera"):
+                mem[k]["camera"] = e["camera"]
+    if mem != antes:
+        p = Path(cfg["_caminho"]).with_name("numeracao.json")
+        try:
+            gravar_json(p, {**ler_json(p, {}), cfg["pasta"]: mem})
+        except OSError:
+            pass  # pasta do projeto só de leitura: vale o que está nos HDs, como antes
+    return mem
 
 
 def pastas_com_numero(raizes: list, fonte: dict, rolo: str) -> list:
@@ -721,7 +903,7 @@ def indice_ocupado(raizes: list, fonte: dict) -> dict:
             if e.get("status") != "cancelado" or pastas_com_numero(raizes, fonte, k)}
 
 
-def sugerir_rolo(raizes: list, fonte: dict) -> str:
+def sugerir_rolo(raizes: list, fonte: dict, mem: dict) -> str:
     pref = fonte["rolo"]
     padrao = re.compile(rf"^{re.escape(pref)}(\d{{3,4}})$")
     maior = 0
@@ -737,7 +919,7 @@ def sugerir_rolo(raizes: list, fonte: dict) -> str:
                     m = padrao.match(x.name)
                     if m:
                         maior = max(maior, int(m.group(1)))
-    for rolo in indice_ocupado(raizes, fonte):
+    for rolo in [*indice_ocupado(raizes, fonte), *mem]:
         m = padrao.match(rolo)
         if m:
             maior = max(maior, int(m.group(1)))
@@ -747,7 +929,7 @@ def sugerir_rolo(raizes: list, fonte: dict) -> str:
 RE_REEL = re.compile(r"^([A-Z])(\d{3})C\d{3}", re.I)  # nome Sony "Cam ID + Reel#": A001C001_261207AB.MP4
 
 
-def rolo_da_camera(raizes: list, fonte: dict, arquivos: list, imp: str) -> tuple:
+def rolo_da_camera(raizes: list, fonte: dict, arquivos: list, imp: str, mem: dict) -> tuple:
     """Câmera com nome "Cam ID + Reel#": o rolo do app segue o reel da câmera (A003 → pasta A003). Devolve
     (rolo ou None, avisos, reel ocupado ou None). Se a letra não bate com a fonte, ou o reel já foi usado por outro cartão, não sugere."""
     if fonte.get("tipo") != "camera":
@@ -761,12 +943,11 @@ def rolo_da_camera(raizes: list, fonte: dict, arquivos: list, imp: str) -> tuple
     if len(reels) > 1:
         avisos.append("Cartão com clipes de mais de um reel (" + ", ".join(l + n for l, n in sorted(reels)) + ").")
     if letra != str(fonte["rolo"]).upper():
-        avisos.append(f"Os clipes são da câmera {letra} ({letra}{num}C…), mas a fonte escolhida é {fonte['nome']}. "
-                      "Confira a fonte.")
-        return None, avisos, None
+        return None, avisos, None  # quem avisa é duvidas_do_cartao
     cand = f"{fonte['rolo']}{num}"
-    e = indice_ocupado(raizes, fonte).get(cand)
-    if (e and e.get("impressao") != imp) or (not e and pastas_com_numero(raizes, fonte, cand)):
+    no_hd = indice_ocupado(raizes, fonte).get(cand)
+    e = no_hd or mem.get(cand)
+    if (e and e.get("impressao") != imp) or (not no_hd and pastas_com_numero(raizes, fonte, cand)):
         return None, avisos, cand
     return cand, avisos, None
 
@@ -791,6 +972,27 @@ def rolo_a_mao(raizes: list, fonte: dict, rolo: str, diaria: str, arquivos: list
     return rolo
 
 
+def duvidas_do_cartao(cfg: dict, fonte: dict, visto: dict) -> list:
+    """O que não bate entre o cartão e a fonte escolhida: cada item precisa do sim do logger para copiar."""
+    out = []
+    if fonte["tipo"] == "camera" and not visto["video"] and visto["audio"]:
+        out.append(f"O cartão só tem som, mas a fonte escolhida é {fonte['nome']}.")
+    if fonte["tipo"] == "som" and visto["video"]:
+        out.append(f"O cartão tem vídeo, mas a fonte escolhida é {fonte['nome']}.")
+    if fonte["tipo"] != "camera":
+        return out
+    do_modelo = fontes_do_modelo(cfg, visto["modelo"])
+    if do_modelo and fonte["id"] not in [f["id"] for f in do_modelo]:
+        out.append(f"A câmera deste cartão é {visto['modelo']}, que no projeto é {' ou '.join(f['nome'] for f in do_modelo)}. "
+                   f"A fonte escolhida é {fonte['nome']}.")
+    letra = visto["letra"]
+    dona = next((f for f in cfg["fontes"] if f["tipo"] == "camera" and f["rolo"].upper() == letra), None)
+    if letra and dona and dona["id"] != fonte["id"]:
+        out.append(f"Os clipes têm a letra {letra}, que no projeto é {dona['nome']}. A fonte escolhida é {fonte['nome']}"
+                   + (f", e o modelo ({visto['modelo']}) combina com ela." if do_modelo and not out else "."))
+    return out
+
+
 def planejar(cfg: dict, origem: str, fonte_id: str, destinos: list, data: dt.date | None = None,
              n_diaria: int | None = None, rolo: str | None = None, equipe: str | None = None) -> dict:
     """Tudo o que se sabe antes de copiar: diária, rolo, arquivos, impressão, se o cartão já foi descarregado."""
@@ -800,6 +1002,7 @@ def planejar(cfg: dict, origem: str, fonte_id: str, destinos: list, data: dt.dat
         raise Falhou(f"a origem {org} não existe (o cartão saiu?)")
     if not destinos:
         raise Falhou("escolha pelo menos um destino")
+    destinos = list({Path(d).expanduser().resolve(): d for d in destinos}.values())
     raizes = [raiz_destino(cfg, d) for d in destinos]
     for d, r in zip(destinos, raizes):
         if not Path(d).expanduser().is_dir():
@@ -808,19 +1011,72 @@ def planejar(cfg: dict, origem: str, fonte_id: str, destinos: list, data: dt.dat
             raise Falhou(f"o destino {r} está dentro da origem")
         if org.resolve().is_relative_to(r.resolve()):
             raise Falhou(f"a origem está dentro do destino {r}")
-    data = data or hoje_da_diaria(cfg)
-    n = n_diaria or sugerir_diaria(raizes, data)
+    mem = guardar_numeracao(cfg, raizes)
     arquivos = listar(org)
     if not arquivos:
         raise Falhou(f"não há arquivos em {org}")
     imp = impressao(org, arquivos)
-    reel, avisos, ocupado = rolo_da_camera(raizes, fonte, arquivos, imp)
+    visto = olhar_cartao(org, arquivos, imp, cfg.get("virada", VIRADA_PADRAO))
+    confirmar = duvidas_do_cartao(cfg, fonte, visto)
+    ja_vistos = clipes_conhecidos(raizes, imp)
+    repetidos = {a: next(iter(v.values())) for a in visto["dias"]
+                 if (v := ja_vistos.get((Path(a).name.lower(), (org / a).stat().st_size)))}
+    dias = Counter(d for a, d in visto["dias"].items() if a not in repetidos) or Counter(visto["dias"].values())
+    hoje = hoje_da_diaria(cfg)
+    vistas = diarias_vistas(raizes, mem)
+    do_cartao = max(dias, default=None)
+    if data is None:
+        data = do_cartao or hoje
+        if not 0 <= (hoje - data).days <= 3 and f"{data:%y%m%d}" not in [d for _, d in vistas.values()]:
+            confirmar.append(f"Os clipes são de {data:%d/%m/%Y}, e hoje é {hoje:%d/%m/%Y}. Confira se o relógio da câmera está certo.")
+    elif dias and data not in dias:
+        confirmar.append(f"Os clipes são de {' e '.join(f'{d:%d/%m/%Y}' for d in sorted(dias))}, mas a data escolhida para a diária "
+                         f"é {data:%d/%m/%Y}.")
+    n = n_diaria or sugerir_diaria(raizes, data, mem)
+    reel, avisos, ocupado = rolo_da_camera(raizes, fonte, arquivos, imp, mem)
+    if n_discos([Path(d).expanduser() for d in destinos]) < len(destinos):
+        avisos.append("Há destinos no mesmo disco: eles contam como uma cópia só, e o cartão só libera com "
+                      f"{pl(cfg['copias_minimas'], 'disco', 'discos diferentes')}.")
+    if len(dias) > 1:
+        avisos.append("Cartão com material de mais de um dia: " + ", ".join(
+            f"{pl(k, 'clipe', 'clipes')} de {d:%d/%m}" for d, k in sorted(dias.items())) + ". Ele fica junto, em uma diária só.")
+    if repetidos:
+        avisos.append(f"{pl(len(repetidos), 'clipe já veio', 'clipes já vieram')} em outro cartão ("
+                      + ", ".join(sorted(set(repetidos.values()))) + "). O cartão é copiado inteiro, e "
+                      "os repetidos que conferirem ficam fora dos relatórios e da timeline.")
+    no_hd = ler_indice(raizes)
+    for r in raizes:
+        if json_danificado(r / PASTA_INDICE / "descargas.json"):
+            avisos.append(f"O índice do {nome_hd(str(r))} está danificado. Li os cartões pelos relatórios e vou refazê-lo nesta "
+                          "descarga. Confira se a lista de cartões está completa e se o HD está bom.")
+    if guardados := sorted(Path(cfg["_caminho"]).parent.glob("numeracao_danificado_*.json")):
+        avisos.append("A numeração guardada neste Mac estava danificada e foi refeita só com os HDs que estão aqui. Confira o número "
+                      f"do cartão. Para este aviso sair, apague {guardados[-1].name} da pasta do projeto.")
+    for nome, (k, d) in sorted(vistas.items()):
+        if k == n and d != f"{data:%y%m%d}":
+            confirmar.append(f"A D{n:02d} já existe com outra data ({nome}). Se é a mesma diária, acerte a data; se não é, mude o "
+                             "número.")
     if rolo:
         rolo = rolo_a_mao(raizes, fonte, rolo, nome_diaria(n, data), arquivos, imp)
+        if rolo not in no_hd and rolo in mem and mem[rolo].get("impressao") != imp:
+            avisos.append(f"O {rolo} já é outro cartão ({mem[rolo].get('diaria')}), em HDs que não estão aqui.")
     else:
-        rolo = reel or sugerir_rolo(raizes, fonte)
+        mesmo = next((k for k, e in mem.items() if e.get("impressao") == imp and e.get("fonte") == fonte["id"]
+                      and k not in no_hd and not pastas_com_numero(raizes, fonte, k)), None)
+        rolo = mesmo or reel or sugerir_rolo(raizes, fonte, mem)
+        if mesmo:
+            avisos.append(f"Este cartão já foi descarregado como {mesmo} ({mem[mesmo].get('diaria')}) em HDs que não estão "
+                          "aqui. Mantive o número.")
+        elif not reel and not ocupado:
+            so_hd = sugerir_rolo(raizes, fonte, {})
+            if rolo != so_hd:
+                avisos.append(f"Estes HDs não têm os cartões anteriores desta fonte (sairia {so_hd}). Segui a numeração guardada "
+                              f"neste Mac: {rolo}.")
+            elif int(rolo[len(fonte["rolo"]):]) == 1:
+                avisos.append("É o primeiro cartão desta fonte nestes HDs e neste Mac. Se já houve outro, digite o número em "
+                              "Cartão nº.")
         if ocupado:
-            e = ler_indice(raizes).get(ocupado) or {}
+            e = no_hd.get(ocupado) or mem.get(ocupado) or {}
             if e.get("status") == "cancelado":
                 onde = " e ".join(str(x) for x in pastas_com_numero(raizes, fonte, ocupado))
                 avisos.append(f"Os clipes são do {ocupado}, mas uma descarga cancelada deixou arquivos nesse número. Vai sair "
@@ -831,9 +1087,13 @@ def planejar(cfg: dict, origem: str, fonte_id: str, destinos: list, data: dt.dat
                               + (f" ({e['diaria']})" if e.get("diaria") else "") + f". Vai sair como {rolo}. Se o número "
                               "antigo está errado, acerte-o em Diária → Cartões; se este cartão tem outro número, digite em "
                               "Cartão nº.")
-    ja = [dict(e, rolo=k) for k, e in ler_indice(raizes).items() if e.get("impressao") == imp]
+    ja = [dict(e, rolo=k) for k, e in no_hd.items() if e.get("impressao") == imp]
+    if any(e["rolo"] == rolo and e.get("diaria") == nome_diaria(n, data) and e.get("fonte") == fonte["id"] for e in ja):
+        confirmar = []  # retomada no mesmo lugar: já foi decidido na primeira vez
     total = sum((org / a).stat().st_size for a in arquivos)
-    return {"fonte": fonte, "origem": str(org), "destinos": [str(r) for r in raizes], "diaria": nome_diaria(n, data),
+    return {"confirmar": confirmar, "camera": visto["modelo"], "data_clipes": do_cartao.isoformat() if do_cartao else "",
+            "fonte_sugerida": sugerir_fonte(cfg, visto["modelo"], visto["letra"]) if fonte["tipo"] == "camera" else None,
+            "fonte": fonte, "origem": str(org), "destinos": [str(r) for r in raizes], "diaria": nome_diaria(n, data),
             "n_diaria": n, "data": data.isoformat(), "rolo": rolo, "arquivos": [a.as_posix() for a in arquivos],
             "bytes": total, "impressao": imp, "ja_descarregado": ja, "avisos": avisos,
             "equipe": equipe_limpa(fonte.get("equipe") if equipe is None else equipe),
@@ -938,9 +1198,10 @@ def copiar_arquivo(src: Path, alvos: list, alg: str, job: Trabalho) -> tuple:
     threads = [threading.Thread(target=escritor, args=(i,), daemon=True) for i in range(len(alvos))]
     for t in threads:
         t.start()
-    h = novo_hash(alg)
-    st = src.stat()
+    inteiro = False
     try:
+        h = novo_hash(alg)
+        st = src.stat()
         with open(src, "rb") as f:
             sem_cache(f)
             while True:
@@ -953,12 +1214,13 @@ def copiar_arquivo(src: Path, alvos: list, alg: str, job: Trabalho) -> tuple:
                 for q in filas:
                     q.put(b)
                 job.andou_copia(len(b))
+        inteiro = True
     finally:
         for q in filas:
             q.put(None)
         for t in threads:
             t.join()
-        if job.cancelar:
+        if job.cancelar or not inteiro:
             for t in temps:
                 try:
                     t.unlink()
@@ -1004,14 +1266,12 @@ def executar(job: Trabalho) -> None:
         job.msg = "Cancelado. Os arquivos que já tinham terminado ficaram; os parciais foram apagados. NÃO FORMATE."
         job.evento("cancelado")
         _resultado_final(job, cancelado=True)
-    except Falhou as e:
-        job.status = "falhou"
-        job.msg = str(e)
-        job.evento(f"FALHOU: {e}")
     except Exception as e:  # noqa: BLE001
         job.status = "falhou"
-        job.msg = f"erro inesperado: {e}"
-        job.evento(traceback.format_exc())
+        job.msg = str(e) if isinstance(e, Falhou) else f"A descarga parou no meio, com um erro inesperado: {e}. NÃO FORMATE."
+        job.evento(f"FALHOU: {e}" if isinstance(e, Falhou) else traceback.format_exc())
+        if job.fase != "preparando":  # já tinha começado a copiar: fica no índice, para retomar com o mesmo número
+            _resultado_final(job, cancelado=True)
     finally:
         job.fase = "fim"
 
@@ -1070,7 +1330,11 @@ def _executar(job: Trabalho) -> None:
         if not copiar_em[a]:
             continue
         job.arquivo = a.as_posix()
-        hashes[a], res = copiar_arquivo(org / a, copiar_em[a], alg, job)
+        try:
+            hashes[a], res = copiar_arquivo(org / a, copiar_em[a], alg, job)
+        except OSError as e:
+            raise Falhou(f"A leitura do cartão parou no meio, em {a}: {e.strerror or e}. NÃO FORMATE. O que já foi copiado fica: "
+                         "confira o leitor e o cabo, escolha o cartão de novo e use Retomar.")
         for alvo, err in res.items():
             if err:
                 erros[a][str(alvo)] = err
@@ -1098,7 +1362,12 @@ def _executar(job: Trabalho) -> None:
                 job.andou_conf(tam[a])
                 continue
             job.arquivo = a.as_posix()
-            hd = hash_arquivo(alvo, alg, job)
+            try:
+                hd = hash_arquivo(alvo, alg, job)
+            except OSError as e:
+                estado[a][str(r)] = f"erro ao ler do HD: {e.strerror or e}"
+                job.evento(f"ERRO ao ler {alvo}: {e}")
+                continue
             if a in hash_cartao:  # já estava lá: espera a leitura do cartão deste arquivo
                 while not hash_cartao[a].wait(0.5):
                     if job.cancelar:
@@ -1184,6 +1453,16 @@ def _executar(job: Trabalho) -> None:
         if origem_tb:
             c["origem"] = origem_estado.get(a, "não relido")
             c["ok"] = c["ok"] and c["origem"] == "ok"
+        try:
+            metadados(a, c)
+        except Cancelado:
+            raise
+        except Exception as e:  # noqa: BLE001  (um clipe estranho não derruba a descarga já conferida)
+            c["alertas"] = [*(c.get("alertas") or []), f"não consegui ler os metadados: {type(e).__name__} {e}"]
+            job.evento(f"{a}: não consegui ler os metadados: {e!r}")
+        return c
+
+    def metadados(a: Path, c: dict) -> None:
         ext = a.suffix.lower()
         boa = next((r for r in raizes if estado[a].get(str(r)) == "ok"), None)
         if fp and boa and ext in EXT_VIDEO | EXT_AUDIO:
@@ -1196,7 +1475,6 @@ def _executar(job: Trabalho) -> None:
             if miniatura(fm, boa / pasta_rolo_rel / a, m.get("duracao", 0), saida, int(mini.get("largura", 480)),
                          curva, mini.get("janela"), m.get("largura"), m.get("altura")):
                 c["frame"] = f"frames/{p['rolo']}/{nomes_frame[a]}"
-        return c
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         clipes = list(ex.map(um_clipe, arquivos))
@@ -1210,9 +1488,15 @@ def _resultado_final(job: Trabalho, clipes: list | None = None, cancelado: bool 
     p, cfg = job.plano, job.cfg
     raizes = [Path(r) for r in p["destinos"]]
     clipes = clipes or []
+    conhecidos = clipes_conhecidos(raizes, rolo=p["rolo"]) if clipes else {}
+    for c in clipes:  # no plano vale nome e tamanho; aqui, o hash
+        dono = conhecidos.get((Path(c["arquivo"]).name.lower(), c["bytes"]), {}).get((job.alg, c["hash"]))
+        if dono and c["ok"]:
+            c["repetido"] = dono
+    n_rep = sum(1 for c in clipes if c.get("repetido"))
     ok_por_destino = {str(r): bool(clipes) and all(c["destinos"].get(str(r)) == "ok" for c in clipes) for r in raizes}
     tudo_ok = not cancelado and bool(clipes) and all(c["ok"] for c in clipes)
-    copias_boas = sum(ok_por_destino.values())
+    copias_boas = n_discos([r for r in raizes if ok_por_destino[str(r)]])
     pode = tudo_ok and copias_boas >= cfg["copias_minimas"]
     ruins = [c for c in clipes if not c["ok"]]
     origem_ruim = [c for c in clipes if c.get("origem") not in (None, "ok")]
@@ -1231,6 +1515,13 @@ def _resultado_final(job: Trabalho, clipes: list | None = None, cancelado: bool 
                "origem_com_erro": len(origem_ruim), "equipe": p.get("equipe", "")}
     if p.get("equipe_manual"):  # trocada no cartão: vale por cima da onda
         entrada["equipe_manual"] = True
+    if p.get("camera"):
+        entrada["camera"] = p["camera"]
+    if p.get("confirmar"):  # só chega aqui com o sim do logger
+        entrada["confirmado"] = p["confirmar"]
+    if cancelado and job.status == "falhou":
+        entrada["interrompido"] = job.msg
+    falhas = []
     if clipes:
         for r in raizes:
             if ok_por_destino[str(r)] and not cancelado and not origem_ruim:
@@ -1238,23 +1529,28 @@ def _resultado_final(job: Trabalho, clipes: list | None = None, cancelado: bool 
                     m = escrever_mhl(r / p["diaria"] / p["fonte"]["pasta"] / p["rolo"], clipes, job.alg, cfg)
                     if m:
                         entrada.setdefault("mhl", {})[str(r)] = m.name
-                except (OSError, Falhou) as e:
+                except Exception as e:  # noqa: BLE001  (a mídia já está conferida: o índice tem que sair)
                     job.evento(f"não consegui escrever o ASC MHL em {r}: {e}")
         for r in raizes:
             try:
                 escrever_relatorios(r, p, entrada, clipes, cfg, job.frames_tmp)
-            except OSError as e:
+            except Exception as e:  # noqa: BLE001
+                falhas.append(f"os relatórios no {nome_hd(str(r))}")
                 job.evento(f"não consegui escrever relatórios em {r}: {e}")
     if job.frames_tmp:
         shutil.rmtree(job.frames_tmp, ignore_errors=True)
+    velho = ler_indice(raizes).get(p["rolo"])
     for r in raizes:
+        if cancelado and velho and velho.get("status") != "cancelado":
+            break  # parou ao conferir de novo um cartão já registrado: o registro de antes continua valendo
         try:
-            idx_p = r / PASTA_INDICE / "descargas.json"
-            idx = ler_json(idx_p, {"rolos": {}})
-            idx.setdefault("rolos", {})[p["rolo"]] = entrada
-            gravar_json(idx_p, idx)
+            idx = indice_do_hd(r)
+            idx["rolos"][p["rolo"]] = entrada
+            gravar_json(r / PASTA_INDICE / "descargas.json", idx)
         except OSError as e:
+            falhas.append(f"o índice do {nome_hd(str(r))}")
             job.evento(f"não consegui gravar o índice em {r}: {e}")
+    guardar_numeracao(cfg, raizes)
     job.resultado = dict(entrada, relatorio=str(raizes[0] / p["diaria"] / PASTA_REL / f"RELATORIO_{p['diaria']}.html"),
                          erros=[{"arquivo": c["arquivo"], "destinos": c["destinos"]} for c in ruins][:50])
     if cancelado:
@@ -1277,6 +1573,11 @@ def _resultado_final(job: Trabalho, clipes: list | None = None, cancelado: bool 
         job.msg = (f"{len(ruins)} arquivo(s) não conferem. NÃO FORMATE. Apague no destino só os arquivos da lista "
                    f"(nunca sobrescrevo mídia) e descarregue de novo como {p['rolo']}: o que já confere fica, "
                    f"o que falta é copiado.")
+    if falhas:
+        job.msg += " Não consegui gravar " + " e ".join(falhas) + ": veja se o HD tem espaço e use Retomar/conferir."
+    if n_rep:
+        job.msg += (f" {pl(n_rep, 'clipe já estava', 'clipes já estavam')} em outro cartão e "
+                    f"{'fica' if n_rep == 1 else 'ficam'} fora dos relatórios e da timeline.")
     job.evento(job.msg)
 
 
@@ -1621,7 +1922,7 @@ def escrever_relatorios(r: Path, p: dict, entrada: dict, clipes: list, cfg: dict
         for c in clipes:
             f.write(f"{c['hash']}  {prefixo}/{c['arquivo']}\n")
     gravar_json(pasta / f"{rolo}.json", {"entrada": entrada, "clipes": clipes, "projeto": cfg["projeto"]})
-    midia = [c for c in clipes if c.get("meta")]
+    midia = [c for c in clipes if c.get("meta") and not fora(c)]
     with open(pasta / f"{rolo}_tecnico.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Rolo", "Arquivo", "Caminho", "Bytes", "Duração (s)", "TC in", "TC out", "fps", "Resolução",
@@ -1635,7 +1936,7 @@ def escrever_relatorios(r: Path, p: dict, entrada: dict, clipes: list, cfg: dict
                         (f"{m.get('taxa')} Hz {m.get('bits') or ''} bits {m.get('canais')} canais"
                          if m.get("tipo") == "audio" else (f"{m.get('audio_canais')} canais"
                                                            if m.get("tipo") == "video" else "")),
-                        "sim" if c["ok"] else "NÃO", "; ".join(c.get("alertas", [])), c["hash"],
+                        "sim" if c["ok"] else "NÃO", "; ".join(c.get("alertas", []) + ([fora(c)] if fora(c) else [])), c["hash"],
                         {None: "", "ok": "ok"}.get(c.get("origem"), c.get("origem", ""))])
     # planilha do logger: criada uma vez e NUNCA sobrescrita (o logger escreve nela)
     log = pasta / f"LOG_{rolo}.csv"
@@ -1738,6 +2039,7 @@ def gerar_relatorio_diaria(pasta: Path, diaria: str, cfg: dict) -> Path:
                       f"</b> · {en['arquivos']} arquivos · {humano(en['bytes'])} · {en['alg'].upper()}"
                       f"{' + cartão relido' if en.get('origem_conferida') else (' · CARTÃO NÃO CONFERE' if en.get('origem_com_erro') else '')} · "
                       f"{e(en['inicio'])} → {e(en['fim'][11:])}</p><ul class=meta>{dests}</ul>"
+                      f"{'<p class=meta>Fora da conta: ' + e(fora_txt(d['fora'])) + '</p>' if d.get('fora') else ''}"
                       f"<table class='clipes{'' if com_frame else ' sem'}'><tr>{'<th>Frame</th>' if com_frame else ''}"
                       f"<th>Clipe</th><th>Notas do log</th><th>Cópias</th>"
                       f"<th>Alertas</th></tr>{''.join(trs)}</table>")
@@ -1955,6 +2257,13 @@ def rolos_da_pasta(pasta: Path) -> list:
                     fr = f"frames/{d['entrada']['rolo']}/{Path(c['arquivo']).stem}.jpg"
                     if (pasta / fr).is_file():
                         c["frame"] = fr
+            saem = [c for c in d.get("clipes") or [] if fora(c)]
+            if saem:  # repetido de outro cartão ou retirado de propósito: nenhum relatório nem timeline conta
+                en = d["entrada"]
+                d["fora"] = saem
+                d["clipes"] = [c for c in d["clipes"] if not fora(c)]
+                d["entrada"] = {**en, "arquivos": en["arquivos"] - len(saem), "bytes": en["bytes"] - sum(c["bytes"] for c in saem),
+                                "duracao": max(0, (en.get("duracao") or 0) - sum((c.get("meta") or {}).get("duracao", 0) for c in saem))}
             rolos.append(d)
     rolos.sort(key=lambda d: (d["entrada"]["fonte"], d["entrada"]["rolo"]))
     return rolos
@@ -2316,12 +2625,217 @@ def _decodifica(b: bytes, enc: str) -> bool:
         return False
 
 
-def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dict:
+def _entrada_trocada(en: dict, rolo: str, diaria: str) -> dict:
+    """A entrada do cartão com o número ou a diária nova, e a troca no histórico."""
+    e = {**en, "rolo": rolo, "diaria": diaria}
+    if rolo != en["rolo"]:
+        e["renumerado"] = (en.get("renumerado") or []) + [{"de": en["rolo"], "para": rolo, "quando": agora()}]
+    if diaria != en["diaria"]:
+        anotar(e, f"mudou da {en['diaria']} para a {diaria}")
+    return e
+
+
+def anotar(en: dict, oque: str) -> None:
+    """Acrescenta ao histórico do cartão (00_RELATORIOS/<cartão>.json)."""
+    en["historico"] = (en.get("historico") or []) + [{"quando": agora(), "oque": oque}]
+
+
+def apagar_pastas_vazias(p: Path) -> None:
+    """Só pastas, e só as vazias: rmdir se recusa a apagar o que tem arquivo."""
+    for x in [*sorted((x for x in p.rglob("*") if x.is_dir()), reverse=True), p]:
+        try:
+            x.rmdir()
+        except OSError:
+            pass
+
+
+def _recolher_diaria_vazia(r: Path, velha: str, nova: str, marca: str) -> None:
+    """A diária que ficou sem cartão nenhum sai da lista: o que sobrou (relatórios) vai para a cópia de segurança. Com
+    qualquer arquivo fora de 00_RELATORIOS, fica onde está."""
+    p = r / velha
+    if not p.is_dir() or any(ler_json(j, {}).get("entrada") for j in (p / PASTA_REL).glob("*.json")) or any(
+            x.is_file() and not x.name.startswith("._") and x.name != ".DS_Store" and not x.is_relative_to(p / PASTA_REL)
+            for x in p.rglob("*")):
+        return
+    info = p / PASTA_REL / INFO_DIARIA
+    if info.is_file() and not (r / nova / PASTA_REL / INFO_DIARIA).exists():
+        shutil.copy2(info, r / nova / PASTA_REL / INFO_DIARIA)
+    destino = r / PASTA_INDICE / marca / "diaria_vazia" / velha
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    p.rename(destino)
+
+
+def mudar_diaria(cfg: dict, raizes: list, rolos: list, para: str, simular: bool = False) -> dict:
+    """Leva cartões já descarregados para outra diária (ex.: descarregados depois da meia-noite com a data errada)."""
+    m = RE_DIARIA.match(para or "")
+    try:
+        dt.datetime.strptime(m.group(2), "%y%m%d")
+    except (AttributeError, ValueError):
+        raise Falhou(f"diária inválida: {para} (ex.: D08_261215)")
+    return renumerar(cfg, raizes, {r: r for r in rolos}, simular, para)
+
+
+# ───────────────────────────── conferir de novo, marcar retirados ─────────────────────────────
+
+class Conferencia:
+    """O andamento de uma conferência, para a tela e para o cancelar."""
+    def __init__(self):
+        self.lock, self.feito, self.total, self.msg, self.cancelar = threading.Lock(), 0, 0, "lendo os relatórios", False
+
+    def andou_conf(self, n: int) -> None:
+        with self.lock:
+            self.feito += n
+
+
+def _mexido_em(d: dict) -> str:
+    return max([d["entrada"].get("fim", ""), *(h["quando"] for h in d["entrada"].get("historico") or [])])
+
+
+def _gravar_no_indice(r: Path, en: dict) -> None:
+    ix = r / PASTA_INDICE / "descargas.json"
+    if ix.is_file():
+        idx = indice_do_hd(r)
+        idx["rolos"][en["rolo"]] = en
+        gravar_json(ix, idx)
+
+
+def conferir_de_novo(cfg: dict, raizes: list, diarias: list, rolo: str = "", job: Conferencia | None = None) -> list:
+    """Relê a mídia dos HDs e compara com o hash lido do cartão na descarga. Um cartão "com erro" volta a PODE FORMATAR se as
+    cópias que o projeto pede baterem agora, todas, com hash do cartão. Só lê a mídia; atualiza relatórios e índice."""
+    job = job or Conferencia()
+    raizes = [r for r in raizes if (r / PASTA_INDICE / "descargas.json").is_file()]
+    cartoes = {}
+    for _, dia, _, d in relatorios_dos_rolos(raizes):
+        en = d["entrada"]
+        if dia in diarias and d.get("clipes") and (not rolo or en["rolo"] == rolo):
+            velho = cartoes.get((dia, en["rolo"]))
+            if not velho or _mexido_em(d) > _mexido_em(velho):  # um HD pode ter ficado fora da última conferência
+                cartoes[dia, en["rolo"]] = d
+    if not cartoes:
+        raise Falhou("não achei " + (f"o {rolo}" if rolo else "cartão nenhum") + " nos HDs marcados")
+    for d in cartoes.values():
+        novo_hash(d["entrada"]["alg"])  # sem a biblioteca do XXH64, para aqui
+        fonte_por_id(cfg, d["entrada"]["fonte"])
+        job.total += len(raizes) * sum(c["bytes"] for c in d["clipes"] if not c.get("retirado"))
+    saida = []
+    for (dia, nome), d in sorted(cartoes.items()):
+        en, clipes = d["entrada"], d["clipes"]
+        vivos = [c for c in clipes if not c.get("retirado")]
+        job.msg = f"{nome} · {dia}"
+
+        def um_hd(r: Path) -> dict:
+            pasta, out = pasta_do_rolo(r / dia, d, cfg), {}
+            for c in vivos:
+                if job.cancelar:
+                    raise Cancelado()
+                arq = pasta / c["arquivo"] if pasta else None
+                if not arq or not arq.is_file():
+                    out[c["arquivo"]] = "faltando"
+                    job.andou_conf(c["bytes"])
+                    continue
+                try:
+                    h = hash_arquivo(arq, en["alg"], job)
+                except OSError as e:
+                    out[c["arquivo"]] = f"erro ao ler: {e}"
+                    continue
+                out[c["arquivo"]] = "ok" if h == c["hash"] else f"DIFERENTE ({h})"
+            return out
+
+        with ThreadPoolExecutor(max_workers=len(raizes)) as ex:
+            achado = dict(zip(raizes, ex.map(um_hd, raizes)))
+        sem_cartao = [c for c in vivos if c.get("origem") not in (None, "ok") or c["hash"] == "ERRO-LEITURA-CARTAO"]
+        bons = [r for r in raizes if vivos and all(v == "ok" for v in achado[r].values())]
+        problemas = [{"arquivo": a, "hd": nome_hd(str(r)), "erro": v} for r in raizes for a, v in achado[r].items() if v != "ok"]
+        for c in vivos:
+            c["destinos"] = {**c["destinos"], **{str(r): achado[r][c["arquivo"]] for r in raizes}}
+            c["ok"] = all(achado[r][c["arquivo"]] == "ok" for r in raizes) and c not in sem_cartao
+        en["destinos"] = {**en["destinos"], **{str(r): r in bons for r in raizes}}
+        pede, antes = cfg["copias_minimas"], en["pode_formatar"]
+        tirados = len(clipes) - len(vivos)
+        boas = n_discos(bons)
+        if boas >= pede and not sem_cartao and (antes or not tirados):
+            en.update(pode_formatar=True, status="ok", copias_boas=boas)
+        elif problemas or sem_cartao:
+            en.update(pode_formatar=False, status="com erro", copias_boas=boas)
+        # sem problema, mas com menos HDs do que o projeto pede: a situação de antes continua valendo
+        en["arquivos_com_erro"] = sum(1 for c in vivos if not c["ok"])
+        if en["pode_formatar"]:
+            msg = "tudo confere" + ("" if antes else ": agora PODE FORMATAR")
+        elif sem_cartao:
+            msg = f"{pl(len(sem_cartao), 'arquivo não tem', 'arquivos não têm')} hash confiável do cartão: monte o cartão e use Retomar/conferir"
+        elif problemas:
+            msg = f"{pl(len(problemas), 'problema', 'problemas')}: NÃO FORMATE"
+        elif boas < pede:
+            msg = f"confere em {pl(boas, 'HD', 'HDs')}, e o projeto pede {pede}: plugue e marque os outros para liberar"
+        else:
+            msg = f"o que está nos HDs confere, mas {pl(tirados, 'arquivo foi retirado', 'arquivos foram retirados')}: não libero para formatar"
+        anotar(en, "conferido de novo em " + " e ".join(nome_hd(str(r)) for r in raizes) + f": {msg}")
+        for r in raizes:
+            escrever_relatorios(r, {"diaria": dia, "rolo": nome, "fonte": fonte_por_id(cfg, en["fonte"])}, en, clipes, cfg)
+            _gravar_no_indice(r, en)
+        saida.append({"rolo": nome, "diaria": dia, "ok": not problemas and not sem_cartao, "pode": en["pode_formatar"], "msg": msg,
+                      "problemas": problemas[:50]})
+    return saida
+
+
+def arquivos_do_cartao(cfg: dict, raizes: list, diaria: str, rolo: str) -> list:
+    """Os arquivos da descarga de um cartão, com os HDs onde cada um falta."""
+    achados = [(r, d) for r, dia, _, d in relatorios_dos_rolos(raizes) if dia == diaria and d["entrada"]["rolo"] == rolo]
+    if not achados:
+        raise Falhou(f"o cartão {rolo} não está nos relatórios da {diaria}")
+    pastas = {r: pasta_do_rolo(r / diaria, d, cfg) for r, d in achados}
+    return [{"arquivo": c["arquivo"], "bytes": c["bytes"], "repetido": c.get("repetido", ""),
+             "retirado": (c.get("retirado") or {}).get("motivo", ""),
+             "falta": [nome_hd(str(r)) for r, p in pastas.items() if not p or not (p / c["arquivo"]).is_file()]}
+            for c in achados[0][1]["clipes"]]
+
+
+def marcar_retirados(cfg: dict, raizes: list, diaria: str, rolo: str, arquivos: list, motivo: str) -> int:
+    """Diz quais arquivos do cartão saíram de propósito (a lista toda: quem não está nela volta). Nada é apagado: eles só
+    deixam de contar nos relatórios, no log e na timeline."""
+    todos = {a["arquivo"]: a for a in arquivos_do_cartao(cfg, raizes, diaria, rolo)}
+    motivo = " ".join(motivo.split())[:120]
+    if set(arquivos) - set(todos):
+        raise Falhou("a lista tem arquivo que não é deste cartão")
+    if not motivo and any(not todos[a]["retirado"] for a in arquivos):
+        raise Falhou("escreva o motivo")
+    hashes, dias = set(), {diaria}
+    for r, dia, j, d in relatorios_dos_rolos(raizes):
+        if dia != diaria or d["entrada"]["rolo"] != rolo:
+            continue
+        for c in d["clipes"]:
+            if c["arquivo"] not in arquivos:
+                c.pop("retirado", None)
+                continue
+            hashes.add(c["hash"])
+            if not c.get("retirado") or motivo:
+                c["retirado"] = {"motivo": motivo, "quando": agora()} if not c.get("retirado") else c["retirado"]
+        anotar(d["entrada"], f"{pl(len(arquivos), 'arquivo retirado', 'arquivos retirados')}" + (f": {motivo}" if motivo else ""))
+        gravar_json(j, d)
+        _gravar_no_indice(r, d["entrada"])
+    for _, dia, j, d in relatorios_dos_rolos(raizes):  # o repetido de um clipe que saiu passa a ser o que conta
+        soltos = [c for c in d.get("clipes") or [] if c.get("repetido") == rolo and c["hash"] in hashes]
+        if soltos:
+            for c in soltos:
+                del c["repetido"]
+            gravar_json(j, d)
+            dias.add(dia)
+    for dia in dias:
+        pastas = [r / dia / PASTA_REL for r in raizes if (r / dia / PASTA_REL).is_dir()]
+        for pz in pastas:
+            gerar_relatorio_diaria(pz, dia, cfg)
+        resumo_diaria(cfg, pastas, dia)
+    return len(arquivos)
+
+
+def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False, para_dia: str = "") -> dict:
     """Troca o número de cartões já descarregados ({"A010": "A009", "A011": "A010"}), em todos os HDs juntos: pasta da
     mídia (só o nome; nenhum arquivo é aberto nem copiado), índice, relatórios, arquivo de hash, planilha de log,
     miniaturas e JPGs de burn-in. A pasta é achada pelos clipes: serve também para acertar o que foi renomeado no Finder.
     O ASC MHL fica como foi escrito (os caminhos dele são relativos à pasta). Antes, copia índice e relatórios para
-    _DESCARGAS/renumerado_<hora>/; se algo falhar no meio, desfaz tudo nos dois HDs."""
+    _DESCARGAS/renumerado_<hora>/; se algo falhar no meio, desfaz tudo nos dois HDs.
+    para_dia: leva os cartões do mapa para essa diária (o número pode ficar o mesmo). Os JPGs de burn-in, que têm a data
+    gravada na imagem, e a diária que ficar vazia vão para a mesma cópia de segurança."""
     mapa = {str(v).strip().upper(): str(n).strip().upper() for v, n in mapa.items()}
     raizes = [r for r in raizes if (r / PASTA_INDICE / "descargas.json").is_file()]
     if not raizes or not mapa:
@@ -2335,8 +2849,10 @@ def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dic
         if not e or e.get("status") == "cancelado" or e.get("fonte") not in fontes:
             raise Falhou(f"o cartão {v} não está no índice dos HDs")
         f = fontes[e["fonte"]]
-        if not re.fullmatch(rf"{re.escape(f['rolo'])}\d{{3,4}}", n) or v == n:
+        if not re.fullmatch(rf"{re.escape(f['rolo'])}\d{{3,4}}", n) or (v == n and not para_dia):
             raise Falhou(f"número inválido para o {v}: use {f['rolo']} e 3 números, diferente do atual")
+        if para_dia == e["diaria"]:
+            raise Falhou(f"o {v} já está na {para_dia}")
         if n not in mapa and n in indice and indice[n].get("status") != "cancelado":  # pasta alheia: conferida adiante
             raise Falhou(f"{n} já é outro cartão ({indice[n].get('diaria')}). Renumere aquele antes")
         pede = sum(bool(x) for x in (e.get("destinos") or {}).values())
@@ -2349,6 +2865,8 @@ def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dic
         for v, n in mapa.items():
             e, f = indice[v], fontes[indice[v]["fonte"]]
             dia, rel = r / e["diaria"], r / e["diaria"] / PASTA_REL
+            dia2 = r / (para_dia or e["diaria"])
+            rel2 = dia2 / PASTA_REL
             d = ler_json(rel / f"{v}.json", None)
             if not d or "entrada" not in d:
                 raise Falhou(f"não achei o relatório do {v} em {rel}")
@@ -2358,46 +2876,54 @@ def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dic
             if atual in origens:
                 raise Falhou(f"dois cartões apontam para a pasta {atual}: confira à mão")
             origens.add(atual)
-            alvos[v] = (atual, dia / f["pasta"] / n)
-            dias.add(e["diaria"])
+            alvos[v] = (atual, dia2 / f["pasta"] / n)
+            dias |= {e["diaria"], dia2.name}
             plano.append({"hd": nome_hd(str(r)), "diaria": e["diaria"], "de": v, "para": n, "pasta_de": atual.name,
-                          "pasta_para": n})
+                          "pasta_para": n, "diaria_para": dia2.name})
             # relatórios
-            d["entrada"]["rolo"] = n
-            d["entrada"].setdefault("renumerado", []).append({"de": v, "para": n, "quando": agora()})
+            d["entrada"] = _entrada_trocada(d["entrada"], n, dia2.name)
             for c in d.get("clipes") or []:
                 if (c.get("frame") or "").startswith(f"frames/{v}/"):
                     c["frame"] = f"frames/{n}/" + c["frame"].split("/", 2)[2]
-            textos.append((rel / f"{v}.json", rel / f"{n}.json",
+            textos.append((rel / f"{v}.json", rel2 / f"{n}.json",
                            json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8")))
             for alg in HASHES:
                 h = rel / f"{v}.{alg}"
                 if h.is_file():
-                    textos.append((h, rel / f"{n}.{alg}", "".join(
+                    textos.append((h, rel2 / f"{n}.{alg}", "".join(
                         re.sub(rf"^(\S+  ){re.escape(f['pasta'])}/{re.escape(v)}/", rf"\g<1>{f['pasta']}/{n}/", ln)
                         for ln in h.read_text(encoding="utf-8").splitlines(keepends=True)).encode("utf-8")))
             for a, b in ((f"{v}_tecnico.csv", f"{n}_tecnico.csv"), (f"LOG_{v}.csv", f"LOG_{n}.csv")):
                 if (rel / a).is_file():
-                    textos.append((rel / a, rel / b, _csv_renumerado(rel / a, v, n, f["pasta"])))
+                    textos.append((rel / a, rel2 / b, _csv_renumerado(rel / a, v, n, f["pasta"])))
             if (rel / "frames" / v).is_dir():
-                mover.append((rel / "frames" / v, rel / "frames" / n))
+                mover.append((rel / "frames" / v, rel2 / "frames" / n))
             for jpg in sorted((rel / f"FRAMES_{e['diaria']}").rglob(f"{v}_*.jpg")):
-                mover.append((jpg, jpg.with_name(n + jpg.name[len(v):])))
+                if para_dia:
+                    guardar.append(jpg)
+                else:
+                    mover.append((jpg, jpg.with_name(n + jpg.name[len(v):])))
         for atual, alvo in alvos.values():
             if atual != alvo:
                 if alvo.exists() and alvo not in origens:
                     raise Falhou(f"a pasta {alvo} já existe e é de outro cartão")
                 mover.append((atual, alvo))
+    mover = [(a, b) for a, b in mover if a != b]
     saem = {a for a, _ in mover} | {a for a, _, _ in textos}
-    guardar = sorted({b for _, b in mover if b.exists() and b not in saem}
+    guardar = sorted(set(guardar) | {b for _, b in mover if b.exists() and b not in saem}
                      | {b for _, b, _ in textos if b.exists() and b not in saem})  # sobras de descarga cancelada
     if any(x.is_dir() and x.parent.name != "frames" for x in guardar):
         raise Falhou("sobrou uma pasta de mídia no caminho: confira à mão")
     R = {"plano": plano, "diarias": sorted(dias), "simulado": simular}
     if simular:
         return R
-    marca = f"renumerado_{dt.datetime.now():%Y%m%d_%H%M%S}"
+    marca = base = f"renumerado_{dt.datetime.now():%Y%m%d_%H%M%S}"
+    k = 2
+    while any((r / PASTA_INDICE / marca).exists() for r in raizes):  # duas trocas no mesmo segundo
+        marca, k = f"{base}_{k}", k + 1
     copias, feitos, escritos = [], [], []
+    indices = {r: indice_do_hd(r) for r in raizes}  # antes de mexer: se estiver danificado, sai dos relatórios
+    novas = [r / para_dia for r in raizes if para_dia and not (r / para_dia).exists()]
 
     def mv(a: Path, b: Path) -> None:
         if b.exists():
@@ -2431,16 +2957,16 @@ def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dic
             a.unlink()
         for _, b, dados in textos:
             escritos.append(b)
+            b.parent.mkdir(parents=True, exist_ok=True)
             b.write_bytes(dados)
         for r in raizes:
             ix = r / PASTA_INDICE / "descargas.json"
-            idx = ler_json(ix, {"rolos": {}})
+            idx = indices[r]
             novo = {}
             for k, e in idx["rolos"].items():
                 if k in mapa:
                     n = mapa[k]
-                    novo[n] = {**e, "rolo": n, "renumerado": (e.get("renumerado") or [])
-                               + [{"de": k, "para": n, "quando": agora()}]}
+                    novo[n] = _entrada_trocada(e, n, para_dia or e["diaria"])
                 elif k not in mapa.values():  # cancelada que ocupava o número novo: sai (fica na cópia)
                     novo[k] = e
             gravar_json(ix, {**idx, "rolos": novo})
@@ -2458,11 +2984,30 @@ def renumerar(cfg: dict, raizes: list, mapa: dict, simular: bool = False) -> dic
                 shutil.copy2(c, x)
             except OSError as y:
                 falhas.append(str(y))
+        for x in novas:
+            apagar_pastas_vazias(x)
         raise Falhou(f"não consegui renumerar: {e}. " + (
             f"ATENÇÃO, não deu para desfazer tudo: {'; '.join(falhas)}. A cópia está em {PASTA_INDICE}/{marca}"
             if falhas else "Desfiz tudo: os HDs estão como antes"))
+    guardar_numeracao(cfg, raizes, {v: indice[v].get("impressao", "") for v in mapa})
+    R["avisos"] = []
+    for _, _, j, d in relatorios_dos_rolos(raizes):  # quem era repetido de um cartão que trocou de número
+        if any(mapa.get(c.get("repetido"), c.get("repetido")) != c.get("repetido") for c in d.get("clipes") or []):
+            for c in d["clipes"]:
+                if c.get("repetido") in mapa:
+                    c["repetido"] = mapa[c["repetido"]]
+            gravar_json(j, d)
+            dias.add(j.parent.parent.name)
+    for r in raizes if para_dia else []:
+        for velha in {indice[v]["diaria"] for v in mapa}:
+            try:
+                _recolher_diaria_vazia(r, velha, para_dia, marca)
+            except OSError as e:
+                R["avisos"].append(f"não consegui recolher a {velha} vazia no {nome_hd(str(r))}: {e}")
     for dia in sorted(dias):
         pastas = [r / dia / PASTA_REL for r in raizes if (r / dia / PASTA_REL).is_dir()]
+        if not pastas:
+            continue
         for pz in pastas:
             gerar_relatorio_diaria(pz, dia, cfg)
         resumo_diaria(cfg, pastas, dia)
@@ -2541,6 +3086,12 @@ def folha_dados(pasta: Path, diaria: str, cfg: dict) -> dict:
         eq = equipe_rolo(en, cfg)
         video = [c for c in d["clipes"] if (c.get("meta") or {}).get("tipo") == "video"
                  or Path(c["arquivo"]).suffix.lower() in EXT_VIDEO]
+        midia_fora = [c for c in d.get("fora", []) if c.get("meta")]
+        if midia_fora:
+            sem_imagem.append((f"{rot_equipe(eq)}: " if varias else "") + f"{en['rolo']} · {en['fonte_nome']} · fora da conta: "
+                              + fora_txt(midia_fora))
+        if not video and not d["clipes"]:
+            continue
         if not video:
             n = len([c for c in d["clipes"] if (c.get("meta") or {}).get("tipo") == "audio"]) or len(d["clipes"])
             sem_imagem.append((f"{rot_equipe(eq)}: " if varias else "")
@@ -4626,7 +5177,11 @@ def verificar(alvo: Path) -> int:
             alg = man.suffix.lstrip(".")
             linhas = [ln.rstrip("\n").split("  ", 1) for ln in man.read_text(encoding="utf-8").splitlines() if ln]
             ok = 0
-            print(f"{d.name}/{man.name}: {len(linhas)} arquivos", flush=True)
+            tirados = {c["arquivo"] for c in ler_json(man.with_suffix(".json"), {}).get("clipes") or [] if c.get("retirado")}
+            n = len(linhas)
+            linhas = [x for x in linhas if not any(x[1].endswith(f"/{man.stem}/{a}") for a in tirados)] if tirados else linhas
+            print(f"{d.name}/{man.name}: {len(linhas)} arquivos" + (f" (fora {n - len(linhas)} retirados de propósito)"
+                                                                     if n > len(linhas) else ""), flush=True)
             for h, rel in linhas:
                 p = d / rel
                 if not p.exists():
@@ -4758,7 +5313,10 @@ class Estado:
         self.job: Trabalho | None = None
         self.luts = luts_resolve()
         self.fj: dict | None = None  # folha de frames ou burn-in (idem)
+        self.cj: dict | None = None  # conferir de novo (idem)
+        self.conf: Conferencia | None = None
         self.rj: dict | None = None  # o envio para o Resolve (roda numa thread à parte)
+        self.trava = threading.Lock()  # dois pedidos juntos não começam duas cópias
         self.token = secrets.token_urlsafe(16)
         self.usar(cfg)
 
@@ -4799,6 +5357,13 @@ def extras(est: Estado) -> list:
             livre = None
         out.append({"caminho": d, "nome": d, "tipo": "pasta", "livre": livre, "montado": livre is not None})
     return out
+
+
+def _fazer_conferencia(cfg: dict, raizes: list, diarias: list, rolo: str, conf: Conferencia, prog) -> dict:
+    try:
+        return {"cartoes": conferir_de_novo(cfg, raizes, diarias, rolo, conf)}
+    except Cancelado:
+        raise Falhou("conferência cancelada. O que já tinha terminado ficou registrado")
 
 
 def _em_fundo(j: dict, fazer) -> None:
@@ -4873,6 +5438,7 @@ def fazer_handler(est: Estado):
                     "diarias": sorted(diarias_existentes([raiz_destino(cfg, d) for d in est.prefs.get("destinos", [])
                                                           if Path(d).is_dir()]), reverse=True),
                     "chrome": bool(achar_chrome()), "resolve_job": est.rj, "frames_job": est.fj,
+                    "conf_job": est.cj and {**est.cj, "k": est.conf.feito, "t": est.conf.total, "msg": est.conf.msg},
                     "aviso": ler_aviso(), "nova": est.nova and {k: est.nova[k] for k in ("versao", "pagina")}})
             return self._resp(404, {"erro": "não existe"})
 
@@ -4896,6 +5462,11 @@ def fazer_handler(est: Estado):
         def _post(self, caminho: str, b: dict) -> dict:
             cfg = est.cfg
             ocupado = est.job is not None and est.job.fase != "fim"
+            conferindo = est.cj is not None and est.cj["fase"] != "fim"
+            if conferindo and caminho in ("/api/iniciar", "/api/renumerar", "/api/mudar_diaria", "/api/retirar", "/api/salvar_projeto",
+                                          "/api/abrir_projeto", "/api/novo_projeto", "/api/refazer", "/api/equipe_rolo",
+                                          "/api/equipes_onda", "/api/pdf_frames", "/api/burnin", "/api/resolve_montar", "/api/atualizar"):
+                raise Falhou("estou conferindo os HDs de novo: espere terminar ou cancele a conferência")
             if caminho in ("/api/planejar", "/api/iniciar"):
                 data = dt.date.fromisoformat(b["data"]) if b.get("data") else None
                 plano = planejar(cfg, b.get("origem", ""), b.get("fonte", ""), b.get("destinos", []), data,
@@ -4909,13 +5480,18 @@ def fazer_handler(est: Estado):
                     raise Falhou("já tem uma descarga rodando")
                 if plano["ja_descarregado"] and not b.get("confirmar_repetido"):
                     raise Falhou("este cartão já foi descarregado; confirme antes")
+                if falta := [x for x in plano["confirmar"] if x not in (b.get("confirmado") or [])]:
+                    raise Falhou("isto não bate, e precisa da sua confirmação: " + " ".join(falta))
+                with est.trava:  # ler o cartão demora: confere de novo na hora de começar
+                    if est.job is not None and est.job.fase != "fim":
+                        raise Falhou("já tem uma descarga rodando")
+                    est.job = Trabalho(cfg, plano)
+                threading.Thread(target=descarregar_e_avisar, args=(est.job,), daemon=True).start()
                 est.prefs["destinos"] = b.get("destinos", [])
                 vol = Path(plano["origem"])
                 if vol.parent == Path("/Volumes"):  # lembra a fonte de cada cartão (dois gravadores de som, p. ex.)
                     est.prefs.setdefault("fonte_por_cartao", {})[vol.name] = plano["fonte"]["id"]
                 est.salvar_prefs()
-                est.job = Trabalho(cfg, plano)
-                threading.Thread(target=descarregar_e_avisar, args=(est.job,), daemon=True).start()
                 return {"ok": True}
             if caminho in ("/api/salvar_projeto", "/api/abrir_projeto", "/api/novo_projeto") and ocupado:
                 raise Falhou("espere a descarga terminar para mexer no projeto")
@@ -4967,11 +5543,34 @@ def fazer_handler(est: Estado):
                     est.prefs["extras"].append(d)
                 est.salvar_prefs()
                 return {"ok": True}
-            if caminho == "/api/renumerar":
-                if ocupado or any(x and x.get("fase") != "fim" for x in (est.rj, est.fj)):
-                    raise Falhou("espere a descarga, os frames ou a montagem no Resolve terminar para trocar o número de "
-                                 "um cartão")
+            if caminho == "/api/cancelar_conferencia":
+                if est.conf:
+                    est.conf.cancelar = True
+                return {"ok": True}
+            if caminho in ("/api/renumerar", "/api/mudar_diaria", "/api/retirar", "/api/arquivos", "/api/conferir"):
+                if caminho != "/api/arquivos" and (ocupado or any(x and x.get("fase") != "fim" for x in (est.rj, est.fj))):
+                    raise Falhou("espere a descarga, os frames ou a montagem no Resolve terminar para mexer nos cartões")
                 raizes = [raiz_destino(cfg, d) for d in est.prefs.get("destinos", []) if Path(d).is_dir()]
+                diaria, rolo = str(b.get("diaria") or ""), str(b.get("rolo") or "")
+                if caminho == "/api/mudar_diaria":
+                    rolos = [rolo]
+                    if b.get("todos"):
+                        rolos = [k for k, e in ler_indice(raizes).items()
+                                 if e.get("diaria") == diaria and e.get("status") != "cancelado"]
+                    return {"ok": True, **mudar_diaria(cfg, raizes, rolos, str(b.get("para") or ""), bool(b.get("simular")))}
+                if caminho == "/api/arquivos":
+                    return {"ok": True, "arquivos": arquivos_do_cartao(cfg, raizes, diaria, rolo)}
+                if caminho == "/api/retirar":
+                    return {"ok": True, "n": marcar_retirados(cfg, raizes, diaria, rolo, list(b.get("arquivos") or []),
+                                                              str(b.get("motivo") or ""))}
+                if caminho == "/api/conferir":
+                    if conferindo:
+                        raise Falhou("já estou conferindo")
+                    est.conf = Conferencia()
+                    est.cj = {"fase": "rodando", "inicio": time.time()}
+                    _em_fundo(est.cj, functools.partial(_fazer_conferencia, cfg, raizes,
+                                                        [diaria] if diaria else sorted(diarias_existentes(raizes)), rolo, est.conf))
+                    return {"ok": True}
                 return {"ok": True, **renumerar(cfg, raizes, {str(b.get("rolo") or ""): str(b.get("novo") or "")},
                                                 bool(b.get("simular")))}
             if caminho == "/api/refazer":
@@ -5165,6 +5764,10 @@ def cli_copiar(cfg: dict, a) -> int:
             print(f"  ATENÇÃO: este cartão já foi descarregado como {e['rolo']} ({e['diaria']}, {e['status']}).")
         print("  Use --rolo para retomar no mesmo rolo, ou --sim para copiar de novo como rolo novo.")
         return 2
+    if plano["confirmar"] and not a.confirmar:
+        print("  Não copiei. Isto não bate:\n" + "\n".join(f"  - {x}" for x in plano["confirmar"])
+              + "\n  Acerte --fonte, --data ou --diaria, ou use --confirmar se está certo assim.")
+        return 2
     job = Trabalho(cfg, plano)
     t = threading.Thread(target=executar, args=(job,), daemon=True)
     t.start()
@@ -5200,8 +5803,9 @@ def main(argv=None) -> int:
     pc.add_argument("--origem", required=True)
     pc.add_argument("--fonte", required=True, help="id da fonte no projeto (A, B, SD...)")
     pc.add_argument("--destinos", nargs="+", required=True)
-    pc.add_argument("--data", help="data da diária AAAA-MM-DD (padrão: hoje; antes da virada do projeto, ontem)")
-    pc.add_argument("--diaria", type=int, help="número da diária (padrão: a de hoje, ou a próxima)")
+    pc.add_argument("--data", help="data da diária AAAA-MM-DD (padrão: a dos clipes)")
+    pc.add_argument("--diaria", type=int, help="número da diária (padrão: a que já tem essa data, ou a próxima)")
+    pc.add_argument("--confirmar", action="store_true", help="copia mesmo se a câmera, a letra ou a data não baterem com o escolhido")
     pc.add_argument("--rolo", help="nome do rolo (padrão: o próximo da fonte)")
     pc.add_argument("--sim", action="store_true", help="copia mesmo se o cartão já foi descarregado")
     pc.add_argument("--equipe", help="equipe do cartão (padrão: a da fonte no projeto)")
@@ -5324,8 +5928,20 @@ def main(argv=None) -> int:
 
 PAGINA = r"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Descarga</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>
+const sisClaro=matchMedia("(prefers-color-scheme: light)"),tema=()=>localStorage.getItem("tema")||"auto";
+function porTema(){const t=tema();document.documentElement.dataset.tema=t==="auto"?(sisClaro.matches?"claro":"escuro"):t}
+sisClaro.addEventListener("change",porTema);porTema();
+</script>
 <style>
-:root{--bg:#111315;--card:#1b1e21;--line:#2c3035;--tx:#e8e8e6;--mu:#8d9399;--ok:#2fbf5b;--av:#e0a526;--er:#ff4d5e;--ac:#4c9fff}
+:root{--bg:#111315;--card:#1b1e21;--line:#2c3035;--tx:#e8e8e6;--mu:#8d9399;--ok:#2fbf5b;--av:#e0a526;--er:#ff4d5e;--ac:#4c9fff;
+ --tit:#c3c8cd;--tx2:#d2d5d8;--bd:#41474e;--sel:#1d2a3a;--cx:#0e1012;--b2:#2a2f35;--pg:#5a1f26;--pgt:#ffd5da;--foco:#a9d0ff;
+ --cam:#8fc3ff;--camb:#2d4a6b;--som:#c6a1ff;--somb:#4a3868;--des:#7fdc9c;--desb:#2c5b3b;--jan:#23272b;--janb:#454b52;--dia:#16191b;--diah:#1d2124;
+ --okf:#14532a;--okt:#c8ffd8;--avf:#3b2d0c;--avt:#ffd98a;--erf:#3d1117;--ert:#ffb3bc;--veu:rgba(0,0,0,.66);--som2:rgba(0,0,0,.6);color-scheme:dark}
+:root[data-tema=claro]{--bg:#f1f2f4;--card:#fff;--line:#d3d7dc;--tx:#1b1e21;--mu:#5a6169;--ok:#157a37;--av:#8a5a00;--er:#c4182b;--ac:#1f6fd0;
+ --tit:#3d444b;--tx2:#333a41;--bd:#9aa2ab;--sel:#e2eefc;--cx:#f7f8f9;--b2:#e2e5e9;--pg:#b3202f;--pgt:#fff;--foco:#0a4fa8;
+ --cam:#15549f;--camb:#a9c9ee;--som:#6a3bb0;--somb:#cfbbee;--des:#17693a;--desb:#a5d6b7;--jan:#fff;--janb:#b9bfc6;--dia:#fafbfc;--diah:#eef1f4;
+ --okf:#d3f3dd;--okt:#0c4a22;--avf:#fdeec6;--avt:#5f3f00;--erf:#fde0e3;--ert:#8c0f1e;--veu:rgba(20,24,28,.45);--som2:rgba(20,24,28,.25);color-scheme:light}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
 header{padding:18px 28px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
 header h1{font-size:22px;margin:0;letter-spacing:.02em}header .esp{color:var(--mu);font-size:14px}
@@ -5333,41 +5949,41 @@ main{display:grid;grid-template-columns:minmax(420px,1fr) minmax(380px,1fr);gap:
 @media(max-width:980px){main{grid-template-columns:1fr}}
 section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px 22px}
 section.ok{border:2px solid var(--ok)}section.av{border:2px solid var(--av)}section.er{border:2px solid var(--er)}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#c3c8cd;margin:0 0 12px;font-weight:700}
+h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--tit);margin:0 0 12px;font-weight:700}
 .vols{display:flex;flex-direction:column;gap:6px}
 .vol{display:flex;align-items:center;gap:10px;padding:13px 14px;font-size:17px;border:1px solid var(--line);border-radius:8px;cursor:pointer;user-select:none}
-.vol:hover{border-color:#41474e}.vol.sel{border-color:var(--ac);background:#1d2a3a}
+.vol:hover{border-color:var(--bd)}.vol.sel{border-color:var(--ac);background:var(--sel)}
 .vol .nm{font-weight:600;flex:1}.vol .tp{font-size:11.5px;color:var(--mu);padding:1px 7px;border:1px solid var(--line);border-radius:20px}
 .vol .tm{font-size:12px;color:var(--mu);font-variant-numeric:tabular-nums;min-width:120px;text-align:right}
-.tp.camera,.tp.camera.Sony{color:#8fc3ff;border-color:#2d4a6b}.tp.som{color:#c6a1ff;border-color:#4a3868}.tp.destino{color:#7fdc9c;border-color:#2c5b3b}
+.tp.camera,.tp.camera.Sony{color:var(--cam);border-color:var(--camb)}.tp.som{color:var(--som);border-color:var(--somb)}.tp.destino{color:var(--des);border-color:var(--desb)}
 label.f{display:block;margin:12px 0 5px;color:var(--mu);font-size:14px}
 textarea{resize:vertical;min-height:70px}
 .gficha{display:grid;grid-template-columns:280px 1fr 44px;gap:8px;margin-bottom:6px;max-width:900px}
 .gficha input{padding:8px 10px;font-size:15px}
-input,select,textarea{background:#0e1012;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:inherit;width:100%}
+input,select,textarea{background:var(--cx);color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:inherit;width:100%}
 .lin{display:flex;gap:10px}.lin>*{flex:1}
-.prev{margin-top:14px;padding:12px;border-radius:8px;background:#0e1012;border:1px dashed var(--line);font-variant-numeric:tabular-nums}
+.prev{margin-top:14px;padding:12px;border-radius:8px;background:var(--cx);border:1px dashed var(--line);font-variant-numeric:tabular-nums}
 .prev b{font-size:20px}.prev .cam{color:var(--mu);font-size:12.5px;word-break:break-all}
 .aviso{color:var(--av)}.erro{color:var(--er)}.ok{color:var(--ok)}
 button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:11px 18px;cursor:pointer;background:#1f6fd0;color:#fff}
-button.sec{background:#2a2f35;color:var(--tx)}button.perigo{background:#5a1f26;color:#ffd5da}button:disabled{opacity:.4;cursor:default}
+button.sec{background:var(--b2);color:var(--tx)}button.perigo{background:var(--pg);color:var(--pgt)}button:disabled{opacity:.4;cursor:default}
 .go{margin-top:18px;width:100%;font-size:24px;padding:22px;border-radius:12px;letter-spacing:.01em}
-.barra{height:22px;background:#0e1012;border-radius:8px;overflow:hidden;border:1px solid var(--line);margin:10px 0 6px}
+.barra{height:22px;background:var(--cx);border-radius:8px;overflow:hidden;border:1px solid var(--line);margin:10px 0 6px}
 .barra i{display:block;height:100%;background:var(--ac);width:0;transition:width .4s}
 .fase{font-size:22px;font-weight:700}.num{font-variant-numeric:tabular-nums;color:var(--mu);font-size:14px}
 .pct{font-size:64px;font-weight:800;line-height:1.05;margin-top:12px;font-variant-numeric:tabular-nums}
 .banner{margin-top:16px;padding:38px 20px;border-radius:14px;font-size:44px;font-weight:900;text-align:center;letter-spacing:.02em;line-height:1.1}
 .banner small{display:block;font-size:16px;font-weight:500;margin-top:12px;letter-spacing:0;line-height:1.4}
-.banner.ok{background:#14532a;color:#c8ffd8;border:2px solid #2fbf5b}.banner.av{background:#3b2d0c;color:#ffd98a;border:1px solid var(--av)}
-.banner.er{background:#3d1117;color:#ffb3bc;border:1px solid var(--er)}
-pre{background:#0e1012;border:1px solid var(--line);border-radius:7px;padding:8px 10px;font-size:11.5px;max-height:170px;overflow:auto;white-space:pre-wrap;color:var(--mu)}
+.banner.ok{background:var(--okf);color:var(--okt);border:2px solid var(--ok)}.banner.av{background:var(--avf);color:var(--avt);border:1px solid var(--av)}
+.banner.er{background:var(--erf);color:var(--ert);border:1px solid var(--er)}
+pre{background:var(--cx);border:1px solid var(--line);border-radius:7px;padding:8px 10px;font-size:11.5px;max-height:170px;overflow:auto;white-space:pre-wrap;color:var(--mu)}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line)}th{color:var(--mu);font-weight:600}
 td.n{text-align:right;font-variant-numeric:tabular-nums}.acoes{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 .chk{display:flex;align-items:center;gap:10px;padding:11px 14px;font-size:17px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;cursor:pointer}
 .chk input{width:20px;height:20px}.chk .tm{margin-left:auto;color:var(--mu);font-size:12px}
 .span2{grid-column:1/-1}
 [hidden]{display:none!important}
-header .dir{margin-left:auto;display:flex;gap:8px}
+header .dir{margin-left:auto;display:flex;gap:8px}header select{width:auto;font-size:14px}
 .tp.hd{color:var(--mu)}
 #editor{padding:20px 28px;max-width:1500px}#editor section{margin-bottom:16px}
 .gf{display:grid;grid-template-columns:130px 1.3fr 78px 80px 1.7fr 1.2fr 190px;gap:8px;align-items:center;margin-bottom:8px}
@@ -5375,28 +5991,28 @@ header .dir{margin-left:auto;display:flex;gap:8px}
 .gf .bt{display:flex;gap:4px;align-items:center}.gf .bt button{padding:7px 10px;font-size:14px}
 .trava{font-size:11.5px;color:var(--av)}input:disabled,select:disabled{opacity:.55}
 .ajuda{color:var(--mu);font-size:13.5px;margin:6px 0 0}
-button:focus-visible{outline:3px solid #a9d0ff;outline-offset:2px}
-.veu{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.66);display:flex;align-items:center;justify-content:center;padding:24px}
-.jan{width:100%;max-width:560px;max-height:100%;overflow:auto;background:#23272b;border:1px solid #454b52;border-radius:14px;padding:26px 28px;box-shadow:0 24px 60px rgba(0,0,0,.6)}
-.jan h3{margin:0 0 10px;font-size:24px;line-height:1.25;overflow-wrap:anywhere}.jan p{margin:0 0 10px;color:#d2d5d8;white-space:pre-line;overflow-wrap:anywhere}
+button:focus-visible{outline:3px solid var(--foco);outline-offset:2px}
+.veu{position:fixed;inset:0;z-index:20;background:var(--veu);display:flex;align-items:center;justify-content:center;padding:24px}
+.jan{width:100%;max-width:560px;max-height:100%;overflow:auto;background:var(--jan);border:1px solid var(--janb);border-radius:14px;padding:26px 28px;box-shadow:0 24px 60px var(--som2)}
+.jan h3{margin:0 0 10px;font-size:24px;line-height:1.25;overflow-wrap:anywhere}.jan p{margin:0 0 10px;color:var(--tx2);white-space:pre-line;overflow-wrap:anywhere}
 .jan .op{display:flex;flex-direction:column;gap:8px;margin-top:18px}.jan .op button{width:100%;text-align:left;padding:13px 18px}
 .jan .op small{display:block;font-size:14px;font-weight:400;margin-top:2px}
-.prog{margin-top:14px;padding:14px 18px;border:1px solid var(--line);border-radius:10px;background:#0e1012}
+.prog{margin-top:14px;padding:14px 18px;border:1px solid var(--line);border-radius:10px;background:var(--cx)}
 .prog .t{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;font-size:18px;font-weight:700;font-variant-numeric:tabular-nums}
 .prog .barra{height:14px;background:var(--card)}
 #avisos{position:fixed;right:28px;bottom:28px;z-index:10;width:calc(100% - 56px);max-width:460px}
-.cartaz{background:#23272b;border:1px solid #454b52;border-left:6px solid var(--ok);border-radius:12px;padding:18px 20px;box-shadow:0 18px 48px rgba(0,0,0,.6)}
+.cartaz{background:var(--jan);border:1px solid var(--janb);border-left:6px solid var(--ok);border-radius:12px;padding:18px 20px;box-shadow:0 18px 48px var(--som2)}
 .cartaz.av{border-left-color:var(--av)}.cartaz.er{border-left-color:var(--er)}
-.cartaz b{display:block;font-size:18px}.cartaz p{margin:4px 0 0;font-size:15px;color:#d2d5d8;overflow-wrap:anywhere}
-.cartaz ul{margin:8px 0 0;padding-left:18px;max-height:150px;overflow:auto;font-size:14px;color:#d2d5d8;overflow-wrap:anywhere}
-.dia{border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden;background:#16191b}
+.cartaz b{display:block;font-size:18px}.cartaz p{margin:4px 0 0;font-size:15px;color:var(--tx2);overflow-wrap:anywhere}
+.cartaz ul{margin:8px 0 0;padding-left:18px;max-height:150px;overflow:auto;font-size:14px;color:var(--tx2);overflow-wrap:anywhere}
+.dia{border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden;background:var(--dia)}
 .dia>button{width:100%;display:grid;grid-template-columns:24px minmax(150px,1.2fr) minmax(90px,.8fr) minmax(90px,.8fr) minmax(200px,1.6fr);gap:12px;align-items:center;text-align:left;background:transparent;color:var(--tx);border-radius:0;min-height:54px;font-weight:400;font-variant-numeric:tabular-nums}
-.dia>button:hover{background:#1d2124}.dia>button:focus-visible{outline-offset:-3px}
+.dia>button:hover{background:var(--diah)}.dia>button:focus-visible{outline-offset:-3px}
 .dia>button b{font-size:18px}.dia .seta{font-size:22px;line-height:1;color:var(--mu)}.dia .sit{font-weight:700}
 .dia .tab{overflow-x:auto;padding:0 18px 10px 50px}.dia td,.dia th{white-space:nowrap}.dia tr:last-child td{border-bottom:0}
 </style></head><body>
 <header><h1 id="tit">Descarga</h1><span class="esp" id="esp"></span>
-<span class="dir"><button id="bNova" hidden></button><button class="sec" id="bProj" title="Editar o projeto, abrir outro ou criar um novo (⌘,)">Projeto…</button></span></header>
+<span class="dir"><button id="bNova" hidden></button><select id="tema" aria-label="Aparência do app" title="Aparência do app"><option value="auto">Igual ao Mac</option><option value="claro">Claro</option><option value="escuro">Escuro</option></select><button class="sec" id="bProj" title="Editar o projeto, abrir outro ou criar um novo (⌘,)">Projeto…</button></span></header>
 <div id="editor" hidden></div>
 <div id="avisos" role="status"></div>
 <main>
@@ -5423,7 +6039,10 @@ button:focus-visible{outline:3px solid #a9d0ff;outline-offset:2px}
 </section>
 <section class="span2">
  <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px"><h2 style="margin:0;flex:1">Já descarregado (destinos marcados)</h2>
+ <button class="sec" id="confTudo" title="Relê a mídia de todas as diárias nos HDs marcados e compara com o que foi lido do cartão">Conferir tudo de novo</button>
  <button class="sec" id="refazer" title="Relê as planilhas LOG_*.csv e refaz os relatórios de todas as diárias nos destinos marcados">Refazer relatórios (puxa as notas do log)</button></div>
+ <div id="cProg" class="prog" style="margin-bottom:12px" hidden><div class="t"><span id="cMsg"></span><span id="cConta"></span></div>
+  <div class="barra"><i id="cBar"></i></div><div class="acoes"><button class="sec" id="cCancelar">Cancelar a conferência</button></div></div>
  <div id="hist"></div>
 </section>
 <section class="span2" id="secDiaria" hidden>
@@ -5541,16 +6160,16 @@ async function atualizar(){
   if(P.fontes.some(f=>f.id===ant))$("fonte").value=ant;if(!projSig){$("data").value=E.hoje;dataMexida=false}projSig=sig;assinatura="";
   $("dlEquipesC").innerHTML="";for(const q of equipesP())$("dlEquipesC").append(el("option",{value:q}));
   $("equipe").innerHTML="";for(const [v,x] of [["","nenhuma"],...equipesP().map(q=>[q,q]),["+","+ Nova equipe…"]])$("equipe").append(el("option",{value:v},x));equipeDaFonte()}
- if(E.hoje!==hojeVisto){if(!dataMexida&&$("data").value!==E.hoje){$("data").value=E.hoje;assinatura=""}hojeVisto=E.hoje}
- $("dicaData").textContent=P.virada?"· até as "+P.virada+"h conta o dia anterior":"";
+ if(E.hoje!==hojeVisto){if(!dataMexida&&!plano&&$("data").value!==E.hoje){$("data").value=E.hoje;assinatura=""}hojeVisto=E.hoje}
+ $("dicaData").textContent="· sai dos clipes";
  const assin=JSON.stringify(E.volumes.concat(E.extras||[]).map(v=>[v.caminho,v.tipo,v.livre==null?null:Math.round(v.livre/1e10)]));
  if(assin!==assinatura){assinatura=assin;desenharOrigens();desenharDestinos()}
- desenharJob();desenharHist();desenharDiarias();desenharFrames();desenharResolve();nativo();
+ desenharJob();desenharHist();desenharDiarias();desenharFrames();desenharConf();desenharResolve();nativo();
 }
 function nativo(){
  const h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.descarga;if(!h)return;
  const j=E.job,R=(j&&j.resultado)||{};
- h.postMessage({titulo:"Descarga · "+E.projeto.projeto,job:!!j,rodando:!!(j&&j.fase!=="fim"),pct:j&&j.total?100*j.feito/j.total:0,
+ h.postMessage({tema:tema(),titulo:"Descarga · "+E.projeto.projeto,job:!!j,rodando:!!(j&&j.fase!=="fim"),pct:j&&j.total?100*j.feito/j.total:0,
   fase:j?j.fase:"",fim:j&&j.fase==="fim"?[j.rolo,j.diaria,j.status,j.msg].join("|"):"",pode:!!R.pode_formatar,projeto:E.projeto_caminho});
 }
 function desenharOrigens(){
@@ -5560,7 +6179,8 @@ function desenharOrigens(){
  for(const v of vs){
   box.append(el("div",{class:"vol"+(origem===v.caminho?" sel":""),onclick:()=>{origem=v.caminho;$("origemManual").value="";
    const F=E.projeto.fontes,lembrada=(E.prefs.fonte_por_cartao||{})[v.nome];
-   const f=(v.letra&&F.find(x=>x.tipo==="camera"&&x.rolo===v.letra))||F.find(x=>x.id===lembrada)
+   dataMexida=false;
+   const f=F.find(x=>x.id===v.fonte)||F.find(x=>x.id===lembrada)
     ||(v.tipo.startsWith("camera")&&F.find(x=>x.tipo==="camera"))||(v.tipo==="som"&&F.find(x=>x.tipo==="som"));
    if(f)$("fonte").value=f.id;equipeDaFonte();
    desenharOrigens();desenharDestinos();planejar()}},
@@ -5579,14 +6199,33 @@ function nCartao(){const n=$("ncartao").value.trim(),f=((E&&E.projeto.fontes)||[
 const equipesP=()=>[...new Set([...E.projeto.fontes.map(f=>f.equipe),...(E.projeto.equipes||[])].filter(Boolean))];
 let fonteAntes="",equipeAntes="";  // para onde voltar se a pessoa abre "+ Nova…" e cancela
 function equipeDaFonte(){$("ncartao").value="";const f=((E&&E.projeto.fontes)||[]).find(x=>x.id===$("fonte").value);$("equipe").value=(f&&f.equipe)||"";fonteAntes=$("fonte").value;equipeAntes=$("equipe").value}
+let denovo=false;  // mudou alguma coisa enquanto o cartão era lido: o plano sai de novo
+let confirmou="";  // o que o logger confirmou, palavra por palavra: se o plano muda, confirma de novo
+const semConfirmar=()=>!!plano&&!!plano.confirmar.length&&confirmou!==JSON.stringify(plano.confirmar);
+function caixaConfirmar(p){
+ if(!plano.confirmar.length)return;
+ const cb=el("input",{type:"checkbox",style:"width:auto"});cb.checked=!semConfirmar();
+ cb.onchange=()=>{confirmou=cb.checked?JSON.stringify(plano.confirmar):"";botaoDescarregar()};
+ const ac=el("div",{class:"acoes"}),f=E.projeto.fontes.find(x=>x.id===plano.fonte_sugerida);
+ if(f&&f.id!==plano.fonte.id)ac.append(el("button",{class:"sec",onclick:()=>{$("fonte").value=f.id;equipeDaFonte();planejar()}},"Usar "+f.nome));
+ if(plano.data_clipes&&plano.data_clipes!==plano.data)ac.append(el("button",{class:"sec",onclick:()=>{dataMexida=false;$("ndiaria").value="";planejar()}},"Usar a data dos clipes"));
+ p.append(el("div",{class:"erro",role:"alert",style:"margin-top:10px"},"Isto não bate:",el("ul",{style:"margin:4px 0"},...plano.confirmar.map(x=>el("li",{},x)))),ac,
+  el("label",{class:"chk",style:"margin-top:8px"},cb,"Conferi, e está certo como escolhi"));
+}
+function botaoDescarregar(){
+ $("go").disabled=!plano||!!plano.ja_descarregado.length||plano.curto||semConfirmar()||!!(E.job&&E.job.fase!=="fim");
+ $("go").textContent=$("go").disabled?"Descarregar":"Descarregar  "+plano.rolo+"  →  "+plano.diaria;
+}
 async function planejar(){
  const o=origemAtual(),ds=destinosSel();plano=null;$("go").disabled=true;$("go").textContent="Descarregar";
  if(!o||!ds.length){$("prev").textContent="Escolha o cartão, a fonte e os destinos.";return}
- if(pedindo)return;pedindo=true;$("prev").textContent="lendo o cartão…";
- const r=await api("/api/planejar",{origem:o,fonte:$("fonte").value,equipe:$("equipe").value,destinos:ds,data:$("data").value,n_diaria:$("ndiaria").value||null,rolo:nCartao()});
- pedindo=false;const p=$("prev");p.innerHTML="";
+ if(pedindo){denovo=true;return}
+ pedindo=true;denovo=false;$("prev").textContent="lendo o cartão…";
+ let r;try{r=await api("/api/planejar",{origem:o,fonte:$("fonte").value,equipe:$("equipe").value,destinos:ds,data:dataMexida?$("data").value:"",n_diaria:$("ndiaria").value||null,rolo:nCartao()})}catch(e){r={erro:"o app não respondeu: "+e}}
+ pedindo=false;if(denovo)return planejar();
+ const p=$("prev");p.innerHTML="";
  if(r.erro){p.append(el("span",{class:"erro"},r.erro));return}
- plano=r.plano;
+ plano=r.plano;if(!dataMexida)$("data").value=plano.data;
  p.append(el("div",{},el("b",{},plano.rolo)," → ",el("b",{},plano.diaria),(plano.equipe?"  ·  equipe "+plano.equipe:"")+"  ·  "+plano.arquivos+" arquivos · "+H(plano.bytes)));
  p.append(el("div",{class:"cam"},plano.destinos[0]+"/"+plano.diaria+"/"+plano.fonte.pasta+"/"+plano.rolo+"/"));
  const curto=ds.filter(d=>r.plano.livre[d]<plano.bytes+1073741824);
@@ -5594,15 +6233,14 @@ async function planejar(){
  if(ds.length<E.projeto.copias_minimas)p.append(el("div",{class:"aviso"},"Só "+ds.length+" destino(s): vai copiar, mas não vai liberar para formatar."));
  for(const av of plano.avisos||[])p.append(el("div",{class:"aviso",style:"margin-top:8px"},"⚠ "+av));
  for(const j of plano.ja_descarregado){
-  p.append(el("div",{class:"aviso",style:"margin-top:8px"},"⚠ Este cartão JÁ foi descarregado como "+j.rolo+" ("+j.diaria+", "+j.status+(j.pode_formatar?", conferido":"")+")."));
+  p.append(el("div",{class:"aviso",style:"margin-top:8px"},"⚠ Este cartão JÁ foi descarregado como "+j.rolo+" ("+j.diaria+", "+(j.interrompido?"parou no meio":j.status)+(j.pode_formatar?", conferido":"")+")."));
   p.append(el("div",{class:"acoes"},el("button",{class:"sec",onclick:()=>iniciar({rolo:j.rolo,n_diaria:parseInt(j.diaria.slice(1)),data:"20"+j.diaria.slice(-6,-4)+"-"+j.diaria.slice(-4,-2)+"-"+j.diaria.slice(-2)})},"Retomar/conferir como "+j.rolo),
    el("button",{class:"perigo",onclick:()=>iniciar({confirmar_repetido:true})},"Copiar como rolo novo "+plano.rolo)));
  }
- $("go").disabled=!!plano.ja_descarregado.length||!!curto.length||(E.job&&E.job.fase!=="fim");
- $("go").textContent=$("go").disabled?"Descarregar":"Descarregar  "+plano.rolo+"  →  "+plano.diaria;
+ plano.curto=!!curto.length;caixaConfirmar(p);botaoDescarregar();
 }
 async function iniciar(extra={}){
- const b=Object.assign({origem:origemAtual(),fonte:$("fonte").value,equipe:$("equipe").value,destinos:destinosSel(),data:$("data").value,n_diaria:$("ndiaria").value||null,rolo:nCartao()},extra);
+ const b=Object.assign({origem:origemAtual(),fonte:$("fonte").value,equipe:$("equipe").value,destinos:destinosSel(),data:dataMexida?$("data").value:"",n_diaria:$("ndiaria").value||null,rolo:nCartao(),confirmado:plano&&!semConfirmar()?plano.confirmar:[]},extra);
  if(extra.rolo)b.confirmar_repetido=true;
  $("go").disabled=true;const r=await api("/api/iniciar",b);
  if(r.erro){alert(r.erro);$("go").disabled=false;return}
@@ -5647,9 +6285,9 @@ function desenharJob(){
   if(R.clipes_com_alerta)box.append(el("p",{class:"aviso"},R.clipes_com_alerta+" clipe(s) fora da especificação do projeto: veja o relatório."));
   for(const e of (R.erros||[]))box.append(el("div",{class:"erro num"},e.arquivo+" → "+Object.entries(e.destinos).map(([k,v])=>k.split("/").slice(-2,-1)+": "+v).join(" · ")));
   const ac=el("div",{class:"acoes"});
-  if(R.relatorio&&j.status!=="cancelado")ac.append(el("button",{class:"sec",onclick:()=>api("/api/abrir",{caminho:R.relatorio}).then(r=>r.erro&&alert(r.erro))},"Abrir relatório"));
+  if(R.relatorio&&j.status!=="cancelado"&&!R.interrompido)ac.append(el("button",{class:"sec",onclick:()=>api("/api/abrir",{caminho:R.relatorio}).then(r=>r.erro&&alert(r.erro))},"Abrir relatório"));
   if(R.pode_formatar&&j.origem.startsWith("/Volumes/"))ac.append(el("button",{class:"sec",onclick:async()=>{const r=await api("/api/ejetar",{});alert(r.erro||"Cartão ejetado.")}},"Ejetar cartão"));
-  ac.append(el("button",{onclick:async()=>{await api("/api/limpar",{});origem=null;atualizar();planejar()}},"Próximo cartão"));
+  ac.append(el("button",{onclick:async()=>{await api("/api/limpar",{});origem=null;dataMexida=false;confirmou="";atualizar();planejar()}},"Próximo cartão"));
   box.append(ac);
  }
  box.append(el("pre",{id:"jlog"},(j.eventos||[]).join("\n")));
@@ -5671,7 +6309,7 @@ function desenharHist(){
   const cs=grupos[d].slice().sort((x,y)=>(x.pode_formatar?1:0)-(y.pode_formatar?1:0)),[cls,tx]=situacaoDia(cs);
   const t=el("table",{},el("tr",{},...["Rolo","Fonte","Cartão","Arquivos","Tamanho","Duração","Fim","Cópias","Situação"].map((x,k)=>el("th",k>2&&k<8&&k!==6?{style:"text-align:right"}:{},x))));
   for(const h of cs){
-   const s=h.pode_formatar?el("span",{class:"ok"},"pode formatar"):el("span",{class:h.status==="ok"?"aviso":"erro"},h.status==="ok"?"poucas cópias":"não formate: "+h.status);
+   const s=h.pode_formatar?el("span",{class:"ok"},"pode formatar"):el("span",{class:h.status==="ok"?"aviso":"erro"},h.status==="ok"?"poucas cópias":"não formate: "+(h.interrompido?"parou no meio":h.status));
    t.append(el("tr",{},el("td",{},el("b",{},h.rolo)),el("td",{},h.fonte_nome),el("td",{},h.volume),el("td",{class:"n"},h.arquivos),el("td",{class:"n"},H(h.bytes)),el("td",{class:"n"},D(h.duracao)),el("td",{},h.fim.slice(5,16)),el("td",{class:"n"},h.copias_boas),el("td",{class:"sit"},s)));
   }
   const tab=el("div",{class:"tab"},t),seta=el("span",{class:"seta","aria-hidden":"true"});
@@ -5714,7 +6352,56 @@ function desenharCartoes(cs,varias){
   if(!temEq){i.hidden=true}
   box.append(el("div",{class:"lin",style:"align-items:center;margin-top:4px"},nr,
    el("span",{class:"num",style:"flex:2"},c.fonte),i,el("span",{class:"num",style:"flex:1.4"},ORIGEM_EQ[c.origem]+(vt?" ("+vt+")":"")),
-   el("span",{style:"max-width:100px"},auto)))}
+   el("span",{style:"max-width:100px"},auto),
+   el("button",{class:"sec",style:"flex:0 0 auto","aria-label":"Consertar o "+c.rolo,onclick:()=>consertar(c.rolo)},"Consertar…")))}
+}
+// ───── consertos de um cartão já descarregado ─────
+async function consertar(rolo){
+ const v=await perguntar("Consertar o "+rolo,["A mídia não é apagada nem alterada em nenhuma destas opções."],
+  [["conferir","Conferir de novo","","Relê o cartão nos HDs marcados e compara com o que foi lido na descarga. Se tudo bater, um cartão com erro pode voltar a PODE FORMATAR."],
+   ["diaria","Mudar de diária…","sec","Para cartão que entrou com a data ou o número da diária errado."],
+   ["retirar","Arquivos retirados de propósito…","sec","Marca o que você apagou dos HDs por querer, para sair dos relatórios."],["nao","Voltar","sec"]]);
+ if(v==="conferir")conferir(rolo);else if(v==="diaria")mudarDiaria(rolo);else if(v==="retirar")retirar(rolo);
+}
+async function conferir(rolo,dia=dAtual){
+ const r=await api("/api/conferir",{diaria:dia,rolo});if(r.erro)return avisar("er","Não comecei a conferir",r.erro);
+ $("avisos").innerHTML="";atualizar();
+}
+function mudarDiaria(rolo){
+ const m=/^D(\d+)_(\d\d)(\d\d)(\d\d)$/.exec(dAtual),dia=dAtual;
+ const n=el("input",{type:"number",min:"1",max:"999",required:""}),d=el("input",{type:"date",required:""}),td=el("input",{type:"checkbox",style:"width:auto"});
+ n.value=+m[1];d.value="20"+m[2]+"-"+m[3]+"-"+m[4];
+ const para=()=>"D"+n.value.padStart(2,"0")+"_"+d.value.slice(2).replaceAll("-","");
+ formulario("Mudar o "+rolo+" de diária",[el("div",{class:"lin"},campo("Diária nº",n),campo("Data",d)),el("label",{class:"chk"},td,"Levar todos os cartões da "+rotDia(dia)),
+  el("p",{class:"ajuda"},"Muda a pasta, o índice e os relatórios em todos os HDs marcados. Os frames com burn-in deste cartão têm a data antiga gravada: vão para a cópia de segurança, e é preciso gerar de novo. Se a diária já está no Resolve, os clipes vão precisar ser religados.")],"Mudar",async()=>{
+  const r=await api("/api/mudar_diaria",{diaria:dia,rolo,todos:td.checked,para:para()});if(r.erro)return r.erro;
+  dAtual=para();avisar(r.avisos.length?"av":"ok",(td.checked?"Cartões na ":rolo+" na ")+rotDia(dAtual),"A cópia do que havia antes está em "+r.copia+", em cada HD.",r.avisos);
+  await atualizar()});
+}
+async function retirar(rolo){
+ const dia=dAtual,r=await api("/api/arquivos",{diaria:dia,rolo});if(r.erro)return avisar("er","Não li os arquivos do "+rolo,r.erro);
+ const motivo=el("input",{maxlength:"120",placeholder:"ex.: repetidos da D04"});
+ const cbs=r.arquivos.map(a=>{const cb=el("input",{type:"checkbox",value:a.arquivo,style:"width:auto"});cb.checked=!!a.retirado;return cb});
+ const faltam=r.arquivos.map((a,i)=>a.falta.length?i:-1).filter(i=>i>=0);
+ const lista=el("div",{style:"max-height:300px;overflow:auto;margin:8px 0"},...r.arquivos.map((a,i)=>el("label",{class:"chk"},cbs[i],el("span",{style:"overflow-wrap:anywhere"},a.arquivo),
+  el("span",{class:"tm"},a.retirado?"retirado: "+a.retirado:a.falta.length?"falta em "+a.falta.join(" e "):a.repetido?"repetido do "+a.repetido:H(a.bytes)))));
+ formulario("Arquivos do "+rolo+" retirados de propósito",[
+  el("p",{class:"ajuda"},faltam.length?faltam.length+" arquivo(s) não estão em algum dos HDs marcados.":"Todos os arquivos estão nos HDs marcados."),
+  faltam.length?el("button",{type:"button",class:"sec",onclick:()=>faltam.forEach(i=>cbs[i].checked=true)},"Marcar os que faltam"):null,lista,campo("Motivo",motivo)].filter(Boolean),"Salvar",async()=>{
+  const s=await api("/api/retirar",{diaria:dia,rolo,arquivos:cbs.filter(x=>x.checked).map(x=>x.value),motivo:motivo.value});if(s.erro)return s.erro;
+  avisar("ok",rolo+": "+s.n+" arquivo(s) fora da conta","Os relatórios da diária foram refeitos. Gere de novo a folha de frames se ela já tinha saído.");carregarDiaria();atualizar()});
+}
+let cVisto=null;
+function desenharConf(){
+ const j=E.conf_job,roda=!!j&&j.fase!=="fim";
+ if(cVisto===null)cVisto=j&&!roda?j.inicio:0;
+ $("cProg").hidden=!roda;$("confTudo").disabled=roda;
+ if(roda){const p=j.t?100*j.k/j.t:0;$("cMsg").textContent="Conferindo de novo: "+j.msg;$("cConta").textContent=j.t?p.toFixed(0)+"% · "+H(j.k)+" de "+H(j.t):"";$("cBar").style.width=p.toFixed(1)+"%";return}
+ if(!j||cVisto===j.inicio)return;cVisto=j.inicio;
+ if(j.erro)return avisar("er","A conferência parou",j.erro);
+ const ruins=j.cartoes.filter(c=>!c.ok),lista=[];
+ for(const c of j.cartoes.length>12?ruins:j.cartoes){lista.push(c.rolo+" ("+c.diaria.split("_")[0]+"): "+c.msg);for(const x of c.problemas.slice(0,10))lista.push("    "+x.arquivo+" no "+x.hd+": "+x.erro)}
+ avisar(ruins.length?"er":"ok",ruins.length?ruins.length+(ruins.length>1?" cartões":" cartão")+" com problema":"Tudo confere",j.cartoes.length+(j.cartoes.length>1?" cartões relidos":" cartão relido")+" nos HDs marcados.",lista);
 }
 async function carregarDiaria(){dAtual=$("dSel").value;const r=await diaria("/api/diaria");
  if(!r)return;$("dLoc").value=r.info.locacao||"";$("dEq").value=r.info.equipe||"";$("dNota").value=r.info.nota||"";
@@ -5925,6 +6612,7 @@ $("bNova").onclick=async()=>{
  const s=await api("/api/atualizar",{});b.disabled=false;
  if(s.erro)avisar("er","Não atualizou",s.erro,[],[["Abrir a página",()=>window.open(n.pagina)]]);else avisar("","Atualizado para a "+n.versao,"Feche e abra o Descarga para usar a versão nova.");
  atualizar()};
+$("tema").value=tema();$("tema").onchange=()=>{localStorage.setItem("tema",$("tema").value);porTema();if(E)nativo()};
 $("bProj").onclick=()=>R?fecharEditor():abrirEditor();
 $("go").onclick=()=>iniciar();
 $("dSel").onchange=async()=>{const nova=$("dSel").value;
@@ -6011,12 +6699,15 @@ $("dFrames").onclick=()=>gerarFrames("/api/pdf_frames");
 $("dBurnin").onclick=()=>gerarFrames("/api/burnin");
 $("dCopiar").onclick=async()=>{if(!await salvarDiaria())return;await copiar($("dTexto").textContent);avisoBotao($("dCopiar"),"Copiado ✓")};
 $("dMostrar").onclick=()=>dPdfs.length&&api("/api/abrir",{caminho:dPdfs[0],revelar:true}).then(r=>r.erro&&alert(r.erro));
+$("cCancelar").onclick=()=>api("/api/cancelar_conferencia",{});
+$("confTudo").onclick=async()=>{const n=E.historico.reduce((s,h)=>s+(h.bytes||0),0);
+ if(await perguntar("Conferir tudo de novo?",["São "+H(n)+" por HD. Pode levar horas, e dá para cancelar. Enquanto isso, o app não descarrega cartões."],[["nao","Agora não","sec"],["sim","Conferir"]])==="sim")conferir("","")};
 $("refazer").onclick=async()=>{const r=await api("/api/refazer",{});alert(r.erro||(r.feitos.length?(r.copiados.length?"Planilhas de log atualizadas:\n"+r.copiados.join("\n")+"\n\n":"")+"Relatórios refeitos:\n"+r.feitos.join("\n"):"Nenhuma diária nos destinos marcados."))};
 $("addExtra").onclick=async()=>{const c=$("extra").value.trim();const r=await api("/api/extra",{caminho:c});if(r.erro)return alert(r.erro);$("extra").value="";tocou=true;novoExtra=c;assinatura="";await atualizar();novoExtra=null;planejar()};
-for(const id of ["data","ndiaria","ncartao"])$(id).onchange=planejar;
+for(const id of ["ndiaria","ncartao"])$(id).onchange=planejar;
 $("fonte").onchange=async()=>{if($("fonte").value==="+"){$("fonte").value=fonteAntes;return novaFonte()}equipeDaFonte();planejar()};
-$("data").addEventListener("change",()=>{dataMexida=$("data").value!==E.hoje});
-$("origemManual").onchange=()=>{origem=null;desenharOrigens();planejar()};
+$("data").addEventListener("change",()=>{dataMexida=!!$("data").value;planejar()});
+$("origemManual").onchange=()=>{origem=null;dataMexida=false;desenharOrigens();planejar()};
 setInterval(async()=>{const antes=assinatura;await atualizar();
  if(antes!==assinatura&&!(E.job&&E.job.fase!=="fim")){if(origem&&!E.volumes.find(v=>v.caminho===origem))origem=null;planejar()}},1500);
 atualizar().then(()=>{if(location.hash==="#editar")abrirEditor()});

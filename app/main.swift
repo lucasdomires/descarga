@@ -248,6 +248,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
             UserDefaults.standard.set(pj, forKey: "projeto")
         }
         if let t = d["titulo"] as? String { janela.title = t }
+        if let t = d["tema"] as? String {  // a barra da janela acompanha a tela; nil = igual ao Mac
+            let nome: NSAppearance.Name? = t == "claro" ? .aqua : t == "escuro" ? .darkAqua : nil
+            if janela.appearance?.name != nome { janela.appearance = nome.flatMap { NSAppearance(named: $0) } }
+        }
         rodando = d["rodando"] as? Bool ?? false
         let pct = d["pct"] as? Double ?? 0
         let fim = d["fim"] as? String ?? ""
@@ -331,11 +335,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
 
     func mostrar(_ titulo: String, _ corpo: String) {
         let html = """
-        <html><body style="margin:0;background:#111315;color:#e8e8e6;font:16px/1.5 -apple-system,sans-serif;
+        <html><body style="margin:0;background:Canvas;color:CanvasText;font:16px/1.5 -apple-system,sans-serif;
         display:flex;align-items:center;justify-content:center;height:100vh"><div style="max-width:640px;padding:30px">
         <h1 style="font-size:26px">\(titulo)</h1><p>\(corpo)</p></div>
-        <style>pre{white-space:pre-wrap;font-size:12px;color:#8d9399;background:#0e1012;padding:10px;border-radius:8px}
-        code{background:#2a2f35;padding:2px 6px;border-radius:5px}</style></body></html>
+        <style>:root{color-scheme:light dark}pre{white-space:pre-wrap;font-size:12px;background:rgba(128,128,128,.15);padding:10px;border-radius:8px}
+        code{background:rgba(128,128,128,.25);padding:2px 6px;border-radius:5px}</style></body></html>
         """
         web.loadHTMLString(html, baseURL: nil)
     }
